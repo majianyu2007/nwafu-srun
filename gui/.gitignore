@@ -1,0 +1,10 @@
+/node_modules/
+/dist/
+/target/
+/src-tauri/gen/
+/src-tauri/target/
+/.cargo/
+*.local
+!/src/lib/
+!/src/lib/**
+/artifacts/
