@@ -1,0 +1,258 @@
+{
+  "hmac_md5": [
+    {
+      "password": "password",
+      "token": "token",
+      "expected": "fd07c716fa2b6a86413916082c8bfdc3"
+    },
+    {
+      "password": "Pass@123!#",
+      "token": "6c2f9e0a1b3d4e5f",
+      "expected": "3b04e644843ffe986a6a385e93b75fd3"
+    },
+    {
+      "password": "",
+      "token": "abc",
+      "expected": "4a23aaec863f1bd0974d4e83910d3e17"
+    }
+  ],
+  "sha1": [
+    {
+      "input": "test",
+      "expected": "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3"
+    },
+    {
+      "input": "nwafu-srun",
+      "expected": "ef8ab874947da14414fa809cd33ef89a25eb2f4f"
+    },
+    {
+      "input": "",
+      "expected": "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    }
+  ],
+  "info_and_chksum": [
+    {
+      "username": "2024010001",
+      "password": "Secret123",
+      "ip": "10.130.6.94",
+      "acid": "1",
+      "challenge": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "expected_md5": "15b0efdff9f57866811f8a912cc30e59",
+      "expected_info": "{SRBX1}BeCAO7q5cKr7N7+gpF2eqSD1NYSy4nBTPYdFRJyTsRyLJ9wWWzEpXI3+vT1RashdIGdxLWwq8nRAnRq3NtkOrAcpKOWU8T1QV2F1Rj/lHaz8lIo9X3w90+TwgyywAV4+MsqZsBlP8h4=",
+      "expected_chksum": "cd879c692700a5a3e504f39e81adb8e7b1eb347c"
+    },
+    {
+      "username": "user\"test",
+      "password": "pass\\word",
+      "ip": "10.0.0.1",
+      "acid": "1",
+      "challenge": "challenge",
+      "expected_md5": "f3c345e4e9be8a0ff628cb5ff1ec62e4",
+      "expected_info": "{SRBX1}Xw8BFHi1tP7XKx7q21qkwa/zw7j0EZRswfE2/T+xjWnn6b5+oOMu5/DEhSEGpiX9+L6/1+fDU3ERIpMuOuntjDRXREGHIacmDVxkCQBJZTXpLHJQ/mvYn40+Fai6YGepRQXgK3uQZbM=",
+      "expected_chksum": "87aa23d3a2a36a3d745054ba8738f5e9a639ab84"
+    },
+    {
+      "username": "alice",
+      "password": "p",
+      "ip": "172.26.1.2",
+      "acid": "2",
+      "challenge": "k",
+      "expected_md5": "8251ba1ec2cd47f553ffa23e1b161572",
+      "expected_info": "{SRBX1}X3iNnynChpOVdzrL9QztwR/3x0nd4xowUslurdkcfWT0WVDFtpOGcqHrBKIyC+72N5zMjRqZl5sj6m5kgueKNwKtp1mfv2gnver7gCp3omVE5MPSvRMboLcZqn4=",
+      "expected_chksum": "49deb82ce3f0e3dab992208e9a51d9c0145afe72"
+    }
+  ],
+  "login_succeeded": [
+    {
+      "res": "ok",
+      "err": "",
+      "err_msg": "",
+      "expected": true
+    },
+    {
+      "res": "",
+      "err": "ok",
+      "err_msg": "",
+      "expected": true
+    },
+    {
+      "res": "Authentication success,Welcome!",
+      "err": "",
+      "err_msg": "",
+      "expected": true
+    },
+    {
+      "res": "Authentication Success,Welcome!",
+      "err": "login_error",
+      "err_msg": "",
+      "expected": true
+    },
+    {
+      "res": "login_error",
+      "err": "login_error",
+      "err_msg": "Authentication success,Welcome!",
+      "expected": true
+    },
+    {
+      "res": "login_error",
+      "err": "login_error",
+      "err_msg": "E2553: Password is error",
+      "expected": false
+    },
+    {
+      "res": "login_error",
+      "err": "login_error",
+      "err_msg": "E2553: Password is unsuccessful",
+      "expected": false
+    },
+    {
+      "res": "unsuccessful",
+      "err": "",
+      "err_msg": "",
+      "expected": false
+    },
+    {
+      "res": "",
+      "err": "",
+      "err_msg": "Welcome back!",
+      "expected": true
+    },
+    {
+      "res": "",
+      "err": "",
+      "err_msg": "authentication failed",
+      "expected": false
+    },
+    {
+      "res": "E2553: Password is error",
+      "err": "login_error",
+      "err_msg": "",
+      "expected": false
+    },
+    {
+      "res": "",
+      "err": "",
+      "err_msg": "",
+      "expected": false
+    },
+    {
+      "res": "login_error",
+      "err": "login_error",
+      "err_msg": "",
+      "expected": false
+    }
+  ],
+  "parse_login_info": [
+    {
+      "body": "jQuery112402812915({\"error\":\"ok\",\"user_name\":\"2024010001\",\"user_balance\":25.50,\"sum_bytes\":123456789,\"user_mac\":\"AA-BB-CC-DD-EE-FF\"})",
+      "ip": "10.130.6.94",
+      "expect_online": true,
+      "username": "2024010001",
+      "balance": "25.50",
+      "used_mb": 123.456789,
+      "mac": "aa:bb:cc:dd:ee:ff"
+    },
+    {
+      "body": "jQuery112402812915({\"error\":\"ok\",\"user_name\":\"student\",\"user_balance\":0,\"sum_bytes\":0})",
+      "ip": "10.130.1.2",
+      "expect_online": true,
+      "username": "student",
+      "balance": "0"
+    },
+    {
+      "body": "jQuery112402812915({\"error\":\"not_online_error\"})",
+      "ip": "10.130.1.2",
+      "expect_online": false
+    }
+  ],
+  "parse_home_page": [
+    {
+      "html": "\u003chtml\u003e\u003chead\u003e\u003cmeta name=\"csrf-param\" content=\"_csrf-8800\"\u003e\u003cmeta name=\"csrf-token\" content=\"tok-home-1\"\u003e\u003c/head\u003e\u003cbody\u003e\u003ca href=\"/home/delete?id=101\u0026amp;user_mac=AA%3ABB%3ACC%3ADD%3AEE%3A01\"\u003e下线\u003c/a\u003e\u003ca href=\"/home/delete?id=102\u0026user_mac=aa:bb:cc:dd:ee:01\"\u003e下线\u003c/a\u003e\u003ca href=\"/home/delete?id=103\u0026amp;user_mac=11-22-33-44-55-66\"\u003e下线\u003c/a\u003e\u003c/body\u003e\u003c/html\u003e",
+      "expected_field_name": "_csrf-8800",
+      "expected_token": "tok-home-1",
+      "expected_sessions": [
+        {
+          "id": "101",
+          "mac": "AA:BB:CC:DD:EE:01"
+        },
+        {
+          "id": "102",
+          "mac": "aa:bb:cc:dd:ee:01"
+        },
+        {
+          "id": "103",
+          "mac": "11-22-33-44-55-66"
+        }
+      ]
+    },
+    {
+      "html": "\u003chtml\u003e\u003chead\u003e\u003cmeta content=\"tok-meta\" name=\"csrf-token\"\u003e\u003c/head\u003e\u003cbody\u003e\u003cinput type=\"hidden\" name=\"_csrf-portal\" value=\"tok-hidden\"\u003e\u003c/body\u003e\u003c/html\u003e",
+      "expected_field_name": "_csrf-portal",
+      "expected_token": "tok-hidden",
+      "expected_sessions": []
+    }
+  ],
+  "parse_mac_auth": [
+    {
+      "html": "\u003chtml\u003e\u003chead\u003e\u003cmeta name=\"csrf-param\" content=\"_csrf-8800\"\u003e\u003cmeta name=\"csrf-token\" content=\"tok123\"\u003e\u003c/head\u003e\u003cbody\u003e\u003ca href=\"/user/delete-mac-auth?mac=AA-BB-CC-DD-EE-01\"\u003e删除\u003c/a\u003e\u003ca href=\"/user/delete-mac-auth?mac=aa%3Abb%3Acc%3Add%3Aee%3A02\"\u003e删除\u003c/a\u003e\u003ca href=\"/user/delete-mac-auth?mac=AA-BB-CC-DD-EE-01\"\u003e删除\u003c/a\u003e\u003c/body\u003e\u003c/html\u003e",
+      "expected_field_name": "_csrf-8800",
+      "expected_token": "tok123",
+      "expected_entries": [
+        {
+          "mac": "aa:bb:cc:dd:ee:01",
+          "raw": "AA-BB-CC-DD-EE-01"
+        },
+        {
+          "mac": "aa:bb:cc:dd:ee:02",
+          "raw": "aa:bb:cc:dd:ee:02"
+        }
+      ]
+    }
+  ],
+  "normalize_mac": [
+    {
+      "input": "AA-BB-CC-DD-EE-FF",
+      "expected": "aa:bb:cc:dd:ee:ff"
+    },
+    {
+      "input": "  aa:BB:cc-DD-ee:ff  ",
+      "expected": "aa:bb:cc:dd:ee:ff"
+    },
+    {
+      "input": "",
+      "expected": ""
+    }
+  ],
+  "redact": [
+    {
+      "input": "GET /login?password=secret\u0026info=SRBX1data\u0026chksum=abc123\u0026username=u1",
+      "expected": "GET /login?password=\u003cREDACTED\u003e\u0026info=\u003cREDACTED\u003e\u0026chksum=\u003cREDACTED\u003e\u0026username=u1"
+    },
+    {
+      "input": "{\"username\":\"u1\",\"password\":\"p@ss\",\"info\":\"{SRBX1}xyz\",\"chksum\":\"deadbeef\"}",
+      "expected": "{\"username\":\"u1\",\"password\":\"\u003cREDACTED\u003e\",\"info\":\"\u003cREDACTED\u003e\",\"chksum\":\"\u003cREDACTED\u003e\"}"
+    }
+  ],
+  "proxy_conflict": [
+    {
+      "error_text": "Post \"https://service.nwafu.edu.cn/home/index\": read tcp 198.18.0.1:9718-\u003e198.18.0.11:443: wsarecv: An existing connection was forcibly closed by the remote host.",
+      "expected": true
+    },
+    {
+      "error_text": "kick request failed: Post \"https://service.nwafu.edu.cn/home/delete\": context deadline exceeded",
+      "expected": true
+    },
+    {
+      "error_text": "dial tcp 198.18.0.11:443: connectex: A connection attempt failed",
+      "expected": true
+    },
+    {
+      "error_text": "connection reset by peer",
+      "expected": true
+    },
+    {
+      "error_text": "E2553: Password is error",
+      "expected": false
+    }
+  ]
+}
