@@ -16,6 +16,8 @@ go test ./...
 
 Deps: `golang.org/x/term`.
 
+GUI (separate toolchain and release): from `gui/`, run `npm ci`, `npm run check`, `npm run tauri dev`; `cargo test -p nwafu-srun-core` covers protocol vectors and keepalive policy. `node scripts/mobile.mjs <android|ios> build` applies the native overlays and packages for the selected platform.
+
 ## Architecture
 
 ```
@@ -31,6 +33,8 @@ pkg/srun/
   mac.go, redact.go
   errors.go                # Sentinel errors + Hint()
 ```
+
+`gui/crates/nwafu-srun-core/` owns the Rust authentication protocol, account store, keepalive policy, diagnostics and redacted logs. `gui/src-tauri/` owns IPC, the desktop tray, and native mobile lifecycle integration; `gui/src/` is the bilingual Svelte UI. GUI packages use `.github/workflows/gui-release.yml`; the Go release and configuration format are independent.
 
 ## Configuration
 

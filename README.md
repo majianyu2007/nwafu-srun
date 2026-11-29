@@ -22,6 +22,32 @@ go build -o nwafu-srun .
 
 `utils/build.sh`、`utils/build.bat` 会同时编译主程序与 `utils/bypass`，输出文件名带平台后缀。
 
+## 图形界面
+
+`gui/` 是独立的 Tauri 桌面和移动应用。桌面版支持后台保活、托盘、网络切换探测、会话与设备管理，默认关闭窗口后继续在托盘运行。**打开应用时自动认证**和**保持在线**在设置中分别开启。
+
+| 平台 | 安装包 |
+| --- | --- |
+| macOS | Universal `.dmg` 或 `.app.tar.gz` |
+| Windows x64 / ARM64 | `.msi` 或 NSIS `.exe` |
+| Linux x64 / ARM64 | `.deb`、`.rpm` 或 `.AppImage` |
+| Android | ARM64、ARMv7、x86_64 或通用 `.apk` |
+| iOS ARM64 | 未签名 `.ipa`，须自行签名后安装 |
+
+Android 可开启前台保活，并通过通知或快捷设置磁贴操作。iOS 按设置在打开或回到前台时认证，也可使用快捷指令中的「连接校园网」「校园网下线」；不提供后台常驻。
+
+桌面版可从 CLI 导入已有账号。GUI 加密保存密码；手动同步或开启自动同步后，CLI 仍按原格式保存明文密码。GUI 仅提供标准认证，不执行计费绕过。
+
+```bash
+cd gui
+npm ci
+npm run tauri dev
+```
+
+本地打包需要对应平台工具链：macOS/iOS 使用 Xcode，Android 使用 JDK 17、Android SDK 和 NDK。`npm run tauri build -- --bundles app,dmg --target universal-apple-darwin` 构建 macOS 通用包；`node scripts/mobile.mjs ios build` 或 `node scripts/mobile.mjs android build --apk` 构建移动端。
+
+GUI 发布工作流独立于 Go CLI。在 `v*` 标签的 CLI Release 就绪后追加安装包。没有 Android 签名密钥时，CI 安装包以 `-ephemeral.apk` 标识，不可覆盖其他临时密钥签名的安装。
+
 ## 快速开始
 
 ```bash
