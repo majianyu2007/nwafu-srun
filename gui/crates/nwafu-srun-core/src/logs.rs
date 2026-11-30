@@ -151,5 +151,9 @@ mod tests {
         logs.push("status", "offline");
         let kinds: Vec<_> = logs.snapshot().into_iter().map(|e| e.kind).collect();
         assert_eq!(kinds, vec!["auth", "keepalive", "status"]);
+        logs.clear();
+        assert!(logs.snapshot().is_empty());
+        logs.push("info", "fresh");
+        assert_eq!(logs.snapshot().len(), 1);
     }
 }

@@ -7,13 +7,13 @@ use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 use url::Url;
 
-use crate::srun::bind::{build_http_client, BindOptions};
+use crate::srun::bind::{build_http_client_with_options, BindOptions, NetworkOptions};
 use crate::srun::constants::{
-    KICK_RETRY_GAP, LOGIN_INFO_RETRY, LOGIN_INFO_RETRY_GAP, LOGIN_SETTLE_DELAY,
-    LOGOUT_SETTLE_DELAY, PORTAL_DOMAIN, PORTAL_FALLBACK, PORTAL_TIMEOUT,
+    BYPASS_VERIFY_DELAY, KICK_RETRY_GAP, LOGIN_INFO_RETRY, LOGIN_INFO_RETRY_GAP, LOGIN_SETTLE_DELAY,
+    LOGOUT_SETTLE_DELAY, PORTAL_DOMAIN, PORTAL_FALLBACK,
 };
 use crate::srun::crypto::{build_chksum, build_info_string, hmac_md5_hex};
-use crate::srun::dns::resolve_base_url;
+use crate::srun::dns::resolve_base_url_with_options;
 use crate::srun::errors::SrunError;
 use crate::srun::mac::normalize_mac;
 use crate::srun::selfservice::SelfServiceClient;
@@ -53,6 +53,7 @@ pub struct TimingConfig {
     pub logout_settle: Duration,
     pub login_info_retry_gap: Duration,
     pub kick_retry_gap: Duration,
+    pub bypass_verify_gap: Duration,
 }
 
 impl Default for TimingConfig {
@@ -62,6 +63,7 @@ impl Default for TimingConfig {
             logout_settle: LOGOUT_SETTLE_DELAY,
             login_info_retry_gap: LOGIN_INFO_RETRY_GAP,
             kick_retry_gap: KICK_RETRY_GAP,
+            bypass_verify_gap: BYPASS_VERIFY_DELAY,
         }
     }
 }
@@ -73,6 +75,7 @@ impl TimingConfig {
             logout_settle: Duration::ZERO,
             login_info_retry_gap: Duration::ZERO,
             kick_retry_gap: Duration::ZERO,
+            bypass_verify_gap: Duration::ZERO,
         }
     }
 }
@@ -185,6 +188,8 @@ pub struct SrunClient {
     pub logout_mode: String,
     pub bind: BindOptions,
     pub timing: TimingConfig,
+    network: NetworkOptions,
+    base_url_resolved: bool,
     http: reqwest::Client,
 }
 
@@ -195,9 +200,24 @@ impl SrunClient {
         acid: impl Into<String>,
         bind: BindOptions,
     ) -> Result<Self, SrunError> {
+        Self::new_with_options(username, password, acid, bind, NetworkOptions::default())
+    }
+
+    pub fn new_with_options(
+        username: impl Into<String>,
+        password: impl Into<String>,
+        acid: impl Into<String>,
+        bind: BindOptions,
+        network: NetworkOptions,
+    ) -> Result<Self, SrunError> {
         let norm_bind = bind.normalized();
-        let http = build_http_client(PORTAL_TIMEOUT, true, &norm_bind)?;
+        let network = network.normalized();
+        let http = build_http_client_with_options(true, &norm_bind, &network)?;
         let acid_str = acid.into();
+        let initial_base = network
+            .custom_portal_url()
+            .unwrap_or(PORTAL_DOMAIN)
+            .to_string();
         Ok(Self {
             username: username.into(),
             password: password.into(),
@@ -208,16 +228,23 @@ impl SrunClient {
             } else {
                 acid_str
             },
-            base_url: PORTAL_DOMAIN.to_string(),
+            base_url: initial_base,
             logout_mode: "portal".to_string(),
             bind: norm_bind,
             timing: TimingConfig::default(),
+            network,
+            base_url_resolved: false,
             http,
         })
     }
 
+    pub fn network_options(&self) -> &NetworkOptions {
+        &self.network
+    }
+
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into().trim_end_matches('/').to_string();
+        self.base_url_resolved = true;
         self
     }
 
@@ -227,18 +254,26 @@ impl SrunClient {
     }
 
     async fn probe_and_set_base_url(&mut self) {
-        if !self.base_url.is_empty() && self.base_url != PORTAL_DOMAIN {
+        if self.base_url_resolved {
+            return;
+        }
+        let configured = self.network.custom_portal_url().unwrap_or(PORTAL_DOMAIN);
+        if !self.base_url.is_empty() && self.base_url != configured {
+            self.base_url_resolved = true;
             return;
         }
         let path = format!("/srun_portal_pc?ac_id={}&theme=pro", self.acid);
-        self.base_url = resolve_base_url(
+        self.base_url = resolve_base_url_with_options(
+            self.network.custom_portal_url().unwrap_or(""),
             PORTAL_DOMAIN,
             PORTAL_FALLBACK,
             &path,
             "http",
             &self.bind,
+            &self.network,
         )
         .await;
+        self.base_url_resolved = true;
     }
 
     fn login_page_url(&self) -> String {
@@ -246,6 +281,14 @@ impl SrunClient {
     }
 
     fn portal_host(&self) -> String {
+        if let Ok(url) = Url::parse(&self.base_url) {
+            if let Some(host) = url.host_str() {
+                return match url.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.to_string(),
+                };
+            }
+        }
         self.base_url
             .trim_start_matches("https://")
             .trim_start_matches("http://")
@@ -472,7 +515,8 @@ impl SrunClient {
         let mac = self.ensure_mac().await.ok_or_else(|| {
             SrunError::MacUndetected("cannot kick sessions without device MAC".to_string())
         })?;
-        let mut ss = SelfServiceClient::new(self.bind.clone())?.with_timing(self.timing);
+        let mut ss = SelfServiceClient::new_with_options(self.bind.clone(), self.network.clone())?
+            .with_timing(self.timing);
         ss.sso_login_with_password(&self.username, &self.password)
             .await?;
         let kicked = ss.kick_all_by_mac(&mac).await?;
@@ -523,7 +567,8 @@ impl SrunClient {
         let mac = self.ensure_mac().await.ok_or_else(|| {
             SrunError::MacUndetected("cannot bind without device MAC".to_string())
         })?;
-        let mut ss = SelfServiceClient::new(self.bind.clone())?.with_timing(self.timing);
+        let mut ss = SelfServiceClient::new_with_options(self.bind.clone(), self.network.clone())?
+            .with_timing(self.timing);
         ss.sso_login_with_password(&self.username, &self.password)
             .await?;
         ss.bind_mac_auth(&mac, remark).await
@@ -533,7 +578,8 @@ impl SrunClient {
         let mac = self.ensure_mac().await.ok_or_else(|| {
             SrunError::MacUndetected("cannot unbind without device MAC".to_string())
         })?;
-        let mut ss = SelfServiceClient::new(self.bind.clone())?.with_timing(self.timing);
+        let mut ss = SelfServiceClient::new_with_options(self.bind.clone(), self.network.clone())?
+            .with_timing(self.timing);
         ss.sso_login_with_password(&self.username, &self.password)
             .await?;
         ss.unbind_mac_auth(&mac).await

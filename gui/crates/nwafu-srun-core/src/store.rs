@@ -33,6 +33,9 @@ pub struct Account {
     pub username: String,
     pub acid: String,
     pub force: bool,
+    pub bypass: bool,
+    pub all: bool,
+    pub bypass_retries: u32,
     pub logout_mode: String,
     pub bind: BindOptions,
 }
@@ -42,6 +45,7 @@ impl Default for Account {
         Self {
             id: String::new(), name: String::new(), username: String::new(),
             acid: "1".into(), force: false, logout_mode: "portal".into(),
+            bypass: false, all: false, bypass_retries: 3,
             bind: BindOptions::default(),
         }
     }
@@ -67,6 +71,14 @@ pub struct Settings {
     pub start_hidden: bool,
     pub close_to_tray: bool,
     pub auto_sync_cli: bool,
+    pub portal_url: String,
+    pub selfservice_url: String,
+    pub campus_dns: Vec<String>,
+    pub request_timeout_secs: u64,
+    pub bypass_system_proxy: bool,
+    pub mac_auth_remark: String,
+    pub tray_display: String,
+    pub balance_display: String,
 }
 
 impl Default for Settings {
@@ -75,29 +87,224 @@ impl Default for Settings {
             keep_alive: false, authenticate_on_open: false, poll_secs: 60,
             network_trigger: true, wake_trigger: true, off_campus: "idle".into(),
             pause_on_logout: true, retries: 3, notification: "important".into(),
-            low_balance: Some(5.0), disconnect_on_low_balance: false,
+            low_balance: None, disconnect_on_low_balance: false,
             theme: "system".into(), locale: "zh-CN".into(),
             autostart: false, start_hidden: false, close_to_tray: true,
             auto_sync_cli: false,
+            portal_url: String::new(),
+            selfservice_url: String::new(),
+            campus_dns: Vec::new(),
+            request_timeout_secs: 10,
+            bypass_system_proxy: true,
+            mac_auth_remark: String::new(),
+            tray_display: "balance".into(),
+            balance_display: "auto".into(),
         }
     }
 }
 
 impl Settings {
-    fn validate(&self) -> Result<()> {
+    fn normalize(&mut self) -> Result<()> {
         if (self.poll_secs != 0 && !(5..=3600).contains(&self.poll_secs)) || self.retries > 10 {
             return Err(StoreError::Invalid("poll interval or retry count out of range"));
+        }
+        if !(3..=60).contains(&self.request_timeout_secs) {
+            return Err(StoreError::Invalid("request timeout must be between 3 and 60 seconds"));
         }
         if !["idle", "slow", "poll"].contains(&self.off_campus.as_str())
             || !["important", "all", "off"].contains(&self.notification.as_str())
             || !["system", "light", "dark"].contains(&self.theme.as_str())
             || !["zh-CN", "en"].contains(&self.locale.as_str())
+            || !["balance", "ip", "icon"].contains(&self.tray_display.as_str())
+            || !["auto", "show", "hide"].contains(&self.balance_display.as_str())
             || self.low_balance.is_some_and(|n| !n.is_finite() || n < 0.0)
         {
             return Err(StoreError::Invalid("unsupported setting value"));
         }
+        self.portal_url = normalize_base_url(&self.portal_url)?;
+        self.selfservice_url = normalize_base_url(&self.selfservice_url)?;
+        self.campus_dns = normalize_campus_dns(&self.campus_dns)?;
+        let remark = self.mac_auth_remark.trim();
+        if remark.chars().count() > 32 {
+            return Err(StoreError::Invalid("MAC-Auth remark must be at most 32 characters"));
+        }
+        self.mac_auth_remark = remark.to_owned();
         Ok(())
     }
+
+    fn validate(&self) -> Result<()> {
+        self.clone().normalize()
+    }
+
+    pub fn effective_mac_auth_remark<'a>(&'a self, fallback: &'a str) -> &'a str {
+        let trimmed = self.mac_auth_remark.trim();
+        if !trimmed.is_empty() {
+            trimmed
+        } else {
+            let fb = fallback.trim();
+            if fb.is_empty() {
+                "NWAFU Srun"
+            } else {
+                fb
+            }
+        }
+    }
+}
+
+fn platform_device_fallback() -> &'static str {
+    #[cfg(target_os = "ios")]
+    {
+        "iPhone"
+    }
+    #[cfg(target_os = "android")]
+    {
+        "Android"
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        "NWAFU Srun"
+    }
+}
+
+fn normalize_device_hostname(raw: &str, platform_fallback: &str) -> String {
+    let mut name = raw.trim().trim_end_matches('.');
+    for suffix in [".localdomain", ".local", ".lan"] {
+        if name.len() > suffix.len()
+            && name.is_char_boundary(name.len() - suffix.len())
+            && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        {
+            name = &name[..name.len() - suffix.len()];
+            break;
+        }
+    }
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(32)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty()
+        || cleaned.eq_ignore_ascii_case("localhost")
+        || cleaned.eq_ignore_ascii_case("localhost.localdomain")
+    {
+        platform_fallback.to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+#[cfg(unix)]
+fn os_hostname() -> Option<String> {
+    extern "C" {
+        fn gethostname(name: *mut std::ffi::c_char, len: usize) -> std::ffi::c_int;
+    }
+    let mut buf = [0u8; 256];
+    let rc = unsafe { gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc == 0 {
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        if let Ok(raw) = std::str::from_utf8(&buf[..len]) {
+            if !raw.trim().is_empty() {
+                return Some(raw.to_string());
+            }
+        }
+    }
+    std::env::var("HOSTNAME").ok()
+}
+
+#[cfg(windows)]
+fn os_hostname() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn os_hostname() -> Option<String> {
+    std::env::var("HOSTNAME").ok()
+}
+
+/// Returns a clean, <= 32-char device hostname suitable as the default
+/// MAC-Auth remark, falling back to platform name (`iPhone`/`Android`/`NWAFU Srun`).
+pub fn default_device_remark() -> String {
+    let fallback = platform_device_fallback();
+    match os_hostname() {
+        Some(raw) => normalize_device_hostname(&raw, fallback),
+        None => fallback.to_string(),
+    }
+}
+
+/// Decides whether balance telemetry should be surfaced in tray/notifications/UI.
+/// - `"hide"` → always hidden
+/// - `"show"` → always shown
+/// - `"auto"` → hidden for carrier accounts (`@` in username) and for `<= 0`
+///   balances when no low-balance threshold is armed and no cutoff triggered.
+pub fn should_show_balance(
+    settings: &Settings,
+    username: &str,
+    raw_balance: &str,
+    low_balance_cutoff: bool,
+) -> bool {
+    match settings.balance_display.as_str() {
+        "hide" => false,
+        "show" => true,
+        _ => {
+            if username.contains('@') {
+                return false;
+            }
+            let zero_or_negative = raw_balance
+                .trim()
+                .parse::<f64>()
+                .is_ok_and(|v| v.is_finite() && v <= 0.0);
+            !(zero_or_negative && settings.low_balance.is_none() && !low_balance_cutoff)
+        }
+    }
+}
+
+fn normalize_base_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(StoreError::Invalid("custom URL contains invalid whitespace or control characters"));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| StoreError::Invalid("custom URL must be a valid http(s) URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(StoreError::Invalid("custom URL must use http or https scheme"));
+    }
+    if parsed.host_str().filter(|h| !h.is_empty()).is_none() {
+        return Err(StoreError::Invalid("custom URL must include a host"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(StoreError::Invalid("custom URL must not include credentials"));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(StoreError::Invalid("custom URL must not include query or fragment"));
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+fn normalize_campus_dns(entries: &[String]) -> Result<Vec<String>> {
+    let mut normalized = Vec::new();
+    let mut count = 0usize;
+    for raw in entries {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        count += 1;
+        if count > 4 {
+            return Err(StoreError::Invalid("at most 4 custom DNS servers are allowed"));
+        }
+        let ip = trimmed
+            .parse::<std::net::Ipv4Addr>()
+            .map_err(|_| StoreError::Invalid("custom DNS entry must be a valid IPv4 address"))?;
+        let canonical = ip.to_string();
+        if !normalized.contains(&canonical) {
+            normalized.push(canonical);
+        }
+    }
+    Ok(normalized)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -161,13 +368,14 @@ impl Store {
     fn open_with_cli(root: PathBuf, cli_path: Option<PathBuf>) -> Result<Self> {
         private_dir(&root)?;
         let state_path = root.join("store.json");
-        let state = match read_private(&state_path) {
+        let mut state = match read_private(&state_path) {
             Ok(bytes) => serde_json::from_slice::<DiskState>(&bytes)
                 .map_err(|_| StoreError::Invalid("invalid GUI store"))?,
             Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => DiskState::default(),
             Err(e) => return Err(e),
         };
         validate_state(&state)?;
+        state.config.settings.normalize()?;
         let key_path = root.join("device.key");
         let key = match read_private(&key_path) {
             Ok(bytes) => bytes.try_into().map_err(|_| StoreError::Invalid("invalid device key"))?,
@@ -266,8 +474,8 @@ impl Store {
         self.persist(next)
     }
 
-    pub fn save_settings(&mut self, settings: Settings) -> Result<()> {
-        settings.validate()?;
+    pub fn save_settings(&mut self, mut settings: Settings) -> Result<()> {
+        settings.normalize()?;
         let mut next = self.state.clone();
         next.config.settings = settings;
         self.persist(next)
@@ -291,6 +499,13 @@ impl Store {
             username: username.into(), name: username.into(),
             acid: nonempty_string(&cli, "acid").unwrap_or("1").into(),
             force: cli.get("force").and_then(Value::as_bool).unwrap_or(false),
+            bypass: cli.get("bypass").and_then(Value::as_bool).unwrap_or(false),
+            all: cli.get("all").and_then(Value::as_bool).unwrap_or(false),
+            bypass_retries: match cli.get("retries") {
+                Some(value) => value.as_u64().and_then(|n| u32::try_from(n).ok())
+                    .ok_or(StoreError::Invalid("invalid CLI retry count"))?,
+                None => 3,
+            },
             logout_mode: nonempty_string(&cli, "logout_mode").unwrap_or("portal").into(),
             bind: BindOptions {
                 ip: nonempty_string(&cli, "bind_ip").unwrap_or_default().into(),
@@ -307,11 +522,6 @@ impl Store {
         next.config.active_id = Some(account.id.clone());
         if let Some(auto_auth) = cli.get("auto_auth").and_then(Value::as_bool) {
             next.config.settings.authenticate_on_open = auto_auth;
-        }
-        if let Some(retries) = cli.get("retries") {
-            next.config.settings.retries = retries.as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or(StoreError::Invalid("invalid CLI retry count"))?;
         }
         next.config.settings.validate()?;
         self.persist(next)?;
@@ -337,7 +547,13 @@ impl Store {
         ] { cli.insert(key.into(), Value::from(value)); }
         cli.insert("force".into(), Value::from(account.force));
         cli.insert("auto_auth".into(), Value::from(self.config().settings.authenticate_on_open));
-        cli.insert("retries".into(), Value::from(self.config().settings.retries));
+        cli.insert("bypass".into(), Value::from(account.bypass));
+        if account.bypass {
+            cli.insert("all".into(), Value::from(account.all));
+        } else {
+            cli.remove("all");
+        }
+        cli.insert("retries".into(), Value::from(account.bypass_retries));
         let parent = path.parent().ok_or(StoreError::Invalid("invalid CLI path"))?;
         private_dir(parent)?;
         let bytes = serde_json::to_vec_pretty(&cli).map_err(|_| StoreError::Invalid("CLI serialization failed"))?;
@@ -371,6 +587,7 @@ fn normalize_account(account: &mut Account) -> Result<()> {
     if !["portal", "selfservice"].contains(&account.logout_mode.as_str()) {
         return Err(StoreError::Invalid("unsupported logout mode"));
     }
+    if account.bypass_retries == 0 { account.bypass_retries = 3; }
     account.bind = account.bind.normalized();
     account.bind.validate().map_err(|_| StoreError::Invalid("invalid network binding"))?;
     Ok(())
@@ -577,10 +794,12 @@ mod tests {
         let mut store = open(&temp);
         let path = store.cli_path.clone().unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, r#"{"version":1,"username":"alice","password":"secret","acid":"2","force":true,"bypass":true,"all":true,"custom":{"x":3}}"#).unwrap();
+        fs::write(&path, r#"{"version":1,"username":"alice","password":"secret","acid":"2","force":true,"bypass":true,"all":true,"retries":5,"custom":{"x":3}}"#).unwrap();
         assert!(store.can_import());
         let a = store.import_cli().unwrap();
         assert_eq!(a.acid, "2");
+        assert!(a.bypass && a.all);
+        assert_eq!(a.bypass_retries, 5);
         store.import_cli().unwrap();
         assert_eq!(store.config().accounts.len(), 1);
         store.export_cli().unwrap();
@@ -589,6 +808,17 @@ mod tests {
         assert_eq!(cli["bypass"], true);
         assert_eq!(cli["all"], true);
         assert_eq!(cli["password"], "secret");
+        assert_eq!(cli["retries"], 5);
+        let mut a = store.active_account().unwrap().clone();
+        a.bypass = false;
+        a.all = false;
+        a.bypass_retries = 7;
+        store.save_account(a, None).unwrap();
+        store.export_cli().unwrap();
+        let cli = read_cli(&path).unwrap();
+        assert_eq!(cli["bypass"], false);
+        assert!(!cli.contains_key("all"));
+        assert_eq!(cli["retries"], 7);
         fs::write(&path, r#"{"version":2,"username":"alice"}"#).unwrap();
         assert!(store.export_cli().is_err());
     }
@@ -619,8 +849,12 @@ mod tests {
 
     #[test]
     fn disconnect_on_low_balance_defaults_false_and_persists() {
+        let defaults = Settings::default();
+        assert!(defaults.low_balance.is_none());
+        assert!(!defaults.disconnect_on_low_balance);
         let temp = tempfile::tempdir().unwrap();
         let mut store = open(&temp);
+        assert!(store.config().settings.low_balance.is_none());
         assert!(!store.config().settings.disconnect_on_low_balance);
         let mut settings = store.config().settings.clone();
         settings.low_balance = Some(10.0);
@@ -634,6 +868,9 @@ mod tests {
         let legacy: Settings = serde_json::from_str(r#"{"low_balance":5.0}"#).unwrap();
         assert!(!legacy.disconnect_on_low_balance);
         assert_eq!(legacy.low_balance, Some(5.0));
+        let empty: Settings = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(empty.low_balance.is_none());
+        assert!(!empty.disconnect_on_low_balance);
     }
 
     #[test]
@@ -641,6 +878,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut store = open(&temp);
         let original = store.save_account(account("alice"), Some("secret".into())).unwrap();
+        let mut settings = store.config().settings.clone();
+        settings.retries = 2;
+        store.save_settings(settings).unwrap();
         let path = store.cli_path.clone().unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, r#"{"version":1,"username":"bob","password":"new-secret","auto_auth":true,"retries":4}"#).unwrap();
@@ -648,8 +888,9 @@ mod tests {
         assert_ne!(original.id, imported.id);
         assert_eq!(store.active_account().unwrap().id, imported.id);
         assert!(store.config().settings.authenticate_on_open);
-        assert_eq!(store.config().settings.retries, 4);
-        fs::write(&path, r#"{"version":1,"username":"charlie","password":"other-secret","retries":999}"#).unwrap();
+        assert_eq!(imported.bypass_retries, 4);
+        assert_eq!(store.config().settings.retries, 2);
+        fs::write(&path, r#"{"version":1,"username":"charlie","password":"other-secret","retries":-1}"#).unwrap();
         assert!(store.import_cli().is_err());
         assert_eq!(store.config().accounts.len(), 2);
         assert_eq!(store.active_account().unwrap().id, imported.id);
@@ -677,5 +918,209 @@ mod tests {
         for name in ["store.json", "device.key"] {
             assert_eq!(fs::metadata(store.root.join(name)).unwrap().permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn advanced_settings_defaults_and_backward_compat_json() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.portal_url, "");
+        assert_eq!(defaults.selfservice_url, "");
+        assert!(defaults.campus_dns.is_empty());
+        assert_eq!(defaults.request_timeout_secs, 10);
+        assert!(defaults.bypass_system_proxy);
+        assert_eq!(defaults.mac_auth_remark, "");
+        assert_eq!(defaults.tray_display, "balance");
+        assert_eq!(defaults.balance_display, "auto");
+
+        // Legacy JSON lacking all new fields deserializes with exact defaults and validates.
+        let legacy: Settings = serde_json::from_str(
+            r#"{"keep_alive":true,"poll_secs":30,"theme":"dark","locale":"en"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.portal_url, "");
+        assert_eq!(legacy.selfservice_url, "");
+        assert!(legacy.campus_dns.is_empty());
+        assert_eq!(legacy.request_timeout_secs, 10);
+        assert!(legacy.bypass_system_proxy);
+        assert_eq!(legacy.mac_auth_remark, "");
+        assert_eq!(legacy.tray_display, "balance");
+        assert_eq!(legacy.balance_display, "auto");
+        assert!(legacy.validate().is_ok());
+
+        let empty: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.request_timeout_secs, 10);
+        assert!(empty.bypass_system_proxy);
+        assert_eq!(empty.mac_auth_remark, "");
+        assert_eq!(empty.tray_display, "balance");
+        assert_eq!(empty.balance_display, "auto");
+    }
+
+    #[test]
+    fn advanced_settings_validation_and_persistence_roundtrip() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = open(&temp);
+
+        // Valid normalization & persistence roundtrip.
+        let mut valid = Settings::default();
+        valid.portal_url = "  https://portal.example.edu.cn:8443/  ".into();
+        valid.selfservice_url = "http://10.20.30.40/sub///".into();
+        valid.campus_dns = vec![
+            " 210.27.82.101 ".into(),
+            "".into(),
+            "210.27.82.102".into(),
+            "210.27.82.101".into(),
+        ];
+        valid.request_timeout_secs = 25;
+        valid.bypass_system_proxy = false;
+        valid.mac_auth_remark = "  宿舍电脑  ".into();
+        valid.tray_display = "ip".into();
+        store.save_settings(valid).unwrap();
+
+        drop(store);
+        let mut reopened = open(&temp);
+        let saved = &reopened.config().settings;
+        assert_eq!(saved.portal_url, "https://portal.example.edu.cn:8443");
+        assert_eq!(saved.selfservice_url, "http://10.20.30.40/sub");
+        assert_eq!(saved.campus_dns, vec!["210.27.82.101", "210.27.82.102"]);
+        assert_eq!(saved.request_timeout_secs, 25);
+        assert!(!saved.bypass_system_proxy);
+        assert_eq!(saved.mac_auth_remark, "宿舍电脑");
+        assert_eq!(saved.tray_display, "ip");
+
+        // Empty mac_auth_remark persists as "" (auto device hostname); effective falls back cleanly.
+        let mut edge = saved.clone();
+        edge.mac_auth_remark = "   ".into();
+        edge.request_timeout_secs = 3;
+        edge.tray_display = "icon".into();
+        edge.campus_dns = vec!["1.1.1.1".into(), "8.8.8.8".into(), "9.9.9.9".into(), "114.114.114.114".into()];
+        reopened.save_settings(edge).unwrap();
+        assert_eq!(reopened.config().settings.mac_auth_remark, "");
+        assert_eq!(
+            reopened.config().settings.effective_mac_auth_remark("My-MacBook"),
+            "My-MacBook"
+        );
+        assert_eq!(
+            reopened.config().settings.effective_mac_auth_remark(""),
+            "NWAFU Srun"
+        );
+        assert_eq!(reopened.config().settings.request_timeout_secs, 3);
+        assert_eq!(reopened.config().settings.tray_display, "icon");
+
+        // 32 Unicode chars accepted; 33 rejected.
+        let mut max_remark = Settings::default();
+        max_remark.mac_auth_remark = "测".repeat(32);
+        max_remark.request_timeout_secs = 60;
+        reopened.save_settings(max_remark).unwrap();
+        let mut over_remark = Settings::default();
+        over_remark.mac_auth_remark = "测".repeat(33);
+        assert!(reopened.save_settings(over_remark).is_err());
+
+        // Invalid custom URLs rejected.
+        for bad_url in [
+            "ftp://portal.nwafu.edu.cn",
+            "portal.nwafu.edu.cn",
+            "https://",
+            "https://user:pass@portal.nwafu.edu.cn",
+            "https://user@portal.nwafu.edu.cn",
+            "https://:pass@portal.nwafu.edu.cn",
+            "https://portal.nwafu.edu.cn?foo=1",
+            "https://portal.nwafu.edu.cn#frag",
+            "https://portal.nwafu.edu.cn/has space",
+            "https://portal.\nnwafu.edu.cn",
+        ] {
+            let mut s = Settings::default();
+            s.portal_url = bad_url.into();
+            assert!(reopened.save_settings(s).is_err(), "expected portal_url {bad_url:?} to fail");
+
+            let mut s = Settings::default();
+            s.selfservice_url = bad_url.into();
+            assert!(reopened.save_settings(s).is_err(), "expected selfservice_url {bad_url:?} to fail");
+        }
+
+        // Invalid DNS lists rejected.
+        for bad_dns in [
+            vec!["1.1.1.1", "2.2.2.2", "3.3.3.3", "4.4.4.4", "5.5.5.5"],
+            vec!["::1"],
+            vec!["dns.nwafu.edu.cn"],
+            vec!["210.27.82.101:53"],
+            vec!["999.0.0.1"],
+        ] {
+            let mut s = Settings::default();
+            s.campus_dns = bad_dns.into_iter().map(str::to_string).collect();
+            assert!(reopened.save_settings(s).is_err());
+        }
+
+        // Invalid request_timeout_secs rejected.
+        for bad_timeout in [0, 1, 2, 61, 300] {
+            let mut s = Settings::default();
+            s.request_timeout_secs = bad_timeout;
+            assert!(reopened.save_settings(s).is_err());
+        }
+
+        // Invalid tray_display rejected.
+        for bad_tray in ["", "status", "both", "BALANCE"] {
+            let mut s = Settings::default();
+            s.tray_display = bad_tray.into();
+            assert!(reopened.save_settings(s).is_err());
+        }
+
+        // Valid and invalid balance_display.
+        for mode in ["auto", "show", "hide"] {
+            let mut s = Settings::default();
+            s.balance_display = mode.into();
+            reopened.save_settings(s).unwrap();
+            assert_eq!(reopened.config().settings.balance_display, mode);
+        }
+        for bad_mode in ["", "always", "never", "AUTO"] {
+            let mut s = Settings::default();
+            s.balance_display = bad_mode.into();
+            assert!(reopened.save_settings(s).is_err());
+        }
+    }
+
+    #[test]
+    fn should_show_balance_respects_mode_carrier_zero_threshold_and_cutoff() {
+        let mut s = Settings::default();
+        assert_eq!(s.balance_display, "auto");
+
+        // Auto mode:
+        assert!(!should_show_balance(&s, "2024010001@cmcc", "48.60", false));
+        assert!(!should_show_balance(&s, "2024010001@unicom", "0.00", false));
+        assert!(!should_show_balance(&s, "2024010001", "0.00", false));
+        assert!(!should_show_balance(&s, "2024010001", "-2.50", false));
+        assert!(should_show_balance(&s, "2024010001", "48.60", false));
+        assert!(should_show_balance(&s, "2024010001", "0.00", true));
+
+        // Explicit threshold shows 0-yuan non-carrier balance, still hides carrier in auto.
+        s.low_balance = Some(5.0);
+        assert!(should_show_balance(&s, "2024010001", "0.00", false));
+        assert!(!should_show_balance(&s, "2024010001@cmcc", "0.00", false));
+
+        // Force show overrides carrier & 0-yuan.
+        s.balance_display = "show".into();
+        s.low_balance = None;
+        assert!(should_show_balance(&s, "2024010001@cmcc", "0.00", false));
+        assert!(should_show_balance(&s, "2024010001", "0.00", false));
+
+        // Force hide overrides paid & cutoff.
+        s.balance_display = "hide".into();
+        assert!(!should_show_balance(&s, "2024010001", "48.60", false));
+        assert!(!should_show_balance(&s, "2024010001", "2.00", true));
+    }
+
+    #[test]
+    fn device_hostname_normalization_and_default_remark() {
+        assert_eq!(normalize_device_hostname("MacBook-Pro.local", "NWAFU Srun"), "MacBook-Pro");
+        assert_eq!(normalize_device_hostname("My-Mac.LOCAL.", "NWAFU Srun"), "My-Mac");
+        assert_eq!(normalize_device_hostname("lab-pc.lan", "NWAFU Srun"), "lab-pc");
+        assert_eq!(normalize_device_hostname("localhost", "Android"), "Android");
+        assert_eq!(normalize_device_hostname("localhost.localdomain", "iPhone"), "iPhone");
+        assert_eq!(normalize_device_hostname("   ", "NWAFU Srun"), "NWAFU Srun");
+        let long = "设".repeat(40);
+        assert_eq!(normalize_device_hostname(&long, "NWAFU Srun").chars().count(), 32);
+
+        let detected = default_device_remark();
+        assert!(!detected.is_empty());
+        assert!(detected.chars().count() <= 32);
     }
 }

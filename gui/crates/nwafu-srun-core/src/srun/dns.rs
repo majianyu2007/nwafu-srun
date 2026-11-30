@@ -4,8 +4,8 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
-use crate::srun::bind::{build_http_client, BindOptions};
-use crate::srun::constants::{CAMPUS_DNS_SERVERS, DNS_TIMEOUT, PROBE_TIMEOUT};
+use crate::srun::bind::{build_http_client_with_options, BindOptions, NetworkOptions};
+use crate::srun::constants::{DNS_TIMEOUT, PROBE_TIMEOUT};
 
 /// Checks if an IP falls inside the RFC 2544 / proxy fake-IP range `198.18.0.0/15`.
 pub fn is_fake_ip(ip: IpAddr) -> bool {
@@ -164,18 +164,67 @@ pub async fn probe_url(client: &reqwest::Client, url: &str) -> bool {
     }
 }
 
-/// Three-layer DNS fallback matching Go `resolveBaseURL`:
-/// 1) Direct domain probe
-/// 2) Campus DNS UDP query + IP probe
-/// 3) Static campus fallback IP
-pub async fn resolve_base_url(
+/// Resolves the portal or self-service base URL honoring `NetworkOptions`.
+/// When `custom_url` is non-empty, probes it directly and (if it uses a domain
+/// host) falls back to custom/campus DNS A-record resolution without ever
+/// falling back to NWAFU's static IPs. When `custom_url` is empty, performs
+/// the three-layer NWAFU fallback (domain -> custom/campus DNS -> fallback IP).
+pub async fn resolve_base_url_with_options(
+    custom_url: &str,
     domain_url: &str,
     fallback_ip: &str,
     test_path: &str,
     fallback_scheme: &str,
     bind: &BindOptions,
+    options: &NetworkOptions,
 ) -> String {
-    let Ok(probe) = build_http_client(PROBE_TIMEOUT, false, bind) else {
+    let custom = custom_url.trim().trim_end_matches('/');
+    let probe_timeout = if options.timeout.is_zero() {
+        PROBE_TIMEOUT
+    } else {
+        PROBE_TIMEOUT.min(options.timeout)
+    };
+    let dns_timeout = DNS_TIMEOUT.min(probe_timeout);
+    let probe_opts = NetworkOptions {
+        timeout: probe_timeout,
+        ..options.clone()
+    };
+
+    if !custom.is_empty() {
+        let Ok(probe) = build_http_client_with_options(false, bind, &probe_opts) else {
+            return custom.to_string();
+        };
+
+        let test_url = format!("{custom}{test_path}");
+        if probe_url(&probe, &test_url).await {
+            return custom.to_string();
+        }
+
+        if let Ok(parsed) = url::Url::parse(custom) {
+            if let Some(url::Host::Domain(host)) = parsed.host() {
+                for dns in options.effective_dns_servers() {
+                    let ips = query_a_records(host, &dns, dns_timeout, bind).await;
+                    for ip in ips {
+                        if is_fake_ip(IpAddr::V4(ip)) {
+                            continue;
+                        }
+                        let mut candidate = parsed.clone();
+                        if candidate.set_ip_host(IpAddr::V4(ip)).is_ok() {
+                            let base = candidate.as_str().trim_end_matches('/').to_string();
+                            let ip_url = format!("{base}{test_path}");
+                            if probe_url(&probe, &ip_url).await {
+                                return base;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return custom.to_string();
+    }
+
+    let Ok(probe) = build_http_client_with_options(false, bind, &probe_opts) else {
         return format!("{fallback_scheme}://{fallback_ip}");
     };
 
@@ -188,8 +237,8 @@ pub async fn resolve_base_url(
         .trim_start_matches("https://")
         .trim_start_matches("http://");
 
-    for dns in CAMPUS_DNS_SERVERS {
-        let ips = query_a_records(host, dns, DNS_TIMEOUT, bind).await;
+    for dns in options.effective_dns_servers() {
+        let ips = query_a_records(host, &dns, dns_timeout, bind).await;
         for ip in ips {
             if is_fake_ip(IpAddr::V4(ip)) {
                 continue;
@@ -202,4 +251,83 @@ pub async fn resolve_base_url(
     }
 
     format!("{fallback_scheme}://{fallback_ip}")
+}
+
+/// Three-layer DNS fallback matching Go `resolveBaseURL`:
+/// 1) Direct domain probe
+/// 2) Campus DNS UDP query + IP probe
+/// 3) Static campus fallback IP
+pub async fn resolve_base_url(
+    domain_url: &str,
+    fallback_ip: &str,
+    test_path: &str,
+    fallback_scheme: &str,
+    bind: &BindOptions,
+) -> String {
+    resolve_base_url_with_options(
+        "",
+        domain_url,
+        fallback_ip,
+        test_path,
+        fallback_scheme,
+        bind,
+        &NetworkOptions::default(),
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    #[tokio::test]
+    async fn resolve_base_url_with_options_uses_custom_url_and_never_falls_back_to_nwafu_ip() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        let custom = format!("http://{addr}/");
+        let opts = NetworkOptions {
+            portal_url: custom.clone(),
+            timeout: Duration::from_millis(400),
+            ..NetworkOptions::default()
+        };
+        let resolved = resolve_base_url_with_options(
+            &custom,
+            "https://portal.nwafu.edu.cn",
+            "172.26.8.11",
+            "/srun_portal_pc?ac_id=1",
+            "http",
+            &BindOptions::default(),
+            &opts,
+        )
+        .await;
+        let _ = handle.join();
+        assert_eq!(resolved, format!("http://{addr}"));
+
+        // Unreachable custom URL stays on custom URL rather than falling back to 172.26.8.11.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let unreachable_custom = format!("http://{closed_addr}");
+        let resolved_unreachable = resolve_base_url_with_options(
+            &unreachable_custom,
+            "https://portal.nwafu.edu.cn",
+            "172.26.8.11",
+            "/srun_portal_pc?ac_id=1",
+            "http",
+            &BindOptions::default(),
+            &opts,
+        )
+        .await;
+        assert_eq!(resolved_unreachable, unreachable_custom);
+        assert!(!resolved_unreachable.contains("172.26.8.11"));
+    }
 }

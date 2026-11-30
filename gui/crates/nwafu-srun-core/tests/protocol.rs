@@ -360,3 +360,736 @@ fn off_campus_fallback_timeout_is_not_proxy_conflict() {
     let domain_timeout = SrunError::PortalUnreachable("portal.nwafu.edu.cn login: request timed out".into());
     assert!(domain_timeout.is_proxy_conflict());
 }
+
+fn session_link(id: &str, mac: &str) -> String {
+    format!("<a href='/home/delete?id={id}&amp;user_mac={mac}'>Disconnect</a>")
+}
+
+#[tokio::test]
+async fn bypass_filters_device_sorts_ids_retries_with_fresh_csrf_and_unbinds() {
+    let own = ["2", "100", "10"].map(|id| session_link(id, "AA-BB-CC-DD-EE-01")).join("");
+    let other = ["7", "9"].map(|id| session_link(id, "AA-BB-CC-DD-EE-02")).join("");
+    let initial = page(&format!("{own}{other}"));
+    let rotated = initial.replace("tok&amp;+=", "new-token");
+    let remaining = page(&format!("{}{other}", ["2", "100"].map(|id| session_link(id, "AA-BB-CC-DD-EE-01")).join("")));
+    let server = LocalServer::start(vec![
+        Reply::ok("authenticated"), Reply::ok(&initial), Reply::ok("success"),
+        Reply::ok(rotated), Reply::ok("success"), Reply::ok(remaining),
+        Reply::ok(page(MAC)), Reply::ok("success"), Reply::ok(page("")),
+    ]);
+    let mut ss = client(&server.url);
+    ss.sso_login_with_password("student", "private-password").await.unwrap();
+    let report = ss.bypass("aa:bb:cc:dd:ee:01", 2).await.unwrap();
+    assert_eq!(report.kicked, 1);
+    assert!(report.warning.is_none());
+    assert_eq!(report.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["2", "100", "7", "9"]);
+    let requests = server.finish();
+    for index in [2, 4] {
+        let pairs = query(&requests[index]);
+        assert_eq!(field(&pairs, "id"), "10");
+        let fake_mac = field(&pairs, "user_mac");
+        assert_ne!(normalize_mac(fake_mac), "aa:bb:cc:dd:ee:01");
+        assert_eq!(u8::from_str_radix(&fake_mac[..2], 16).unwrap() & 3, 2);
+        assert_eq!(field(&form(&requests[index]), "user_mac"), fake_mac);
+    }
+    assert_eq!(field(&form(&requests[4]), "_csrf-8800"), "new-token");
+    assert_eq!(field(&query(&requests[7]), "mac"), "AA-BB-CC-DD-EE-01");
+}
+
+#[tokio::test]
+async fn bypass_all_leaves_single_sessions_and_mac_auth_untouched() {
+    let first = ["2", "100", "10"].map(|id| session_link(id, "AA-BB-CC-DD-EE-01")).join("");
+    let second = ["7", "9"].map(|id| session_link(id, "AA-BB-CC-DD-EE-02")).join("");
+    let single = session_link("55", "AA-BB-CC-DD-EE-03");
+    let first_remaining = ["2", "100"].map(|id| session_link(id, "AA-BB-CC-DD-EE-01")).join("");
+    let remaining = format!("{first_remaining}{}{single}", session_link("7", "AA-BB-CC-DD-EE-02"));
+    let server = LocalServer::start(vec![
+        Reply::ok("authenticated"), Reply::ok(page(&format!("{first}{second}{single}"))),
+        Reply::ok("success"), Reply::ok(page(&format!("{first_remaining}{second}{single}"))),
+        Reply::ok("success"), Reply::ok(page(&remaining)),
+    ]);
+    let mut ss = client(&server.url);
+    ss.sso_login_with_password("student", "private-password").await.unwrap();
+    let report = ss.bypass("", 1).await.unwrap();
+    assert_eq!(report.kicked, 2);
+    assert!(report.warning.is_none());
+    assert_eq!(report.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["2", "100", "7", "55"]);
+    let requests = server.finish();
+    assert_eq!(field(&query(&requests[2]), "id"), "10");
+    assert_eq!(field(&query(&requests[4]), "id"), "9");
+}
+
+#[tokio::test]
+async fn bypass_does_not_claim_removal_or_unbind_when_session_remains() {
+    let sessions = page(&format!("{SESSION}{}", session_link("102", "AA-BB-CC-DD-EE-01")));
+    let server = LocalServer::start(vec![
+        Reply::ok("authenticated"), Reply::ok(&sessions), Reply::ok("success"), Reply::ok(sessions),
+    ]);
+    let mut ss = client(&server.url);
+    ss.sso_login_with_password("student", "private-password").await.unwrap();
+    assert!(matches!(ss.bypass("aa:bb:cc:dd:ee:01", 1).await, Err(SrunError::KickFailed(_))));
+    let requests = server.finish();
+    assert!(requests.iter().all(|request| !request.contains("/user/")));
+}
+
+#[tokio::test]
+async fn bypass_single_session_reports_mac_auth_failure_without_claiming_removal() {
+    let server = LocalServer::start(vec![
+        Reply::ok("authenticated"), Reply::ok(page(SESSION)), Reply::ok(page(MAC)),
+        Reply::ok("<div class='alert-danger'>Cannot unbind</div>"),
+    ]);
+    let mut ss = client(&server.url);
+    ss.sso_login_with_password("student", "private-password").await.unwrap();
+    let report = ss.bypass("aa:bb:cc:dd:ee:01", 1).await.unwrap();
+    assert_eq!(report.kicked, 0);
+    assert_eq!(report.sessions[0].id, "101");
+    assert!(report.warning.unwrap().contains("server rejected MAC-Auth"));
+    assert!(server.finish().iter().all(|request| !request.starts_with("POST /home/delete")));
+}
+
+struct RoutingServer {
+    url: String,
+    thread: thread::JoinHandle<Vec<String>>,
+}
+
+impl RoutingServer {
+    fn start(expected: usize, handler: impl Fn(&str) -> Reply + Send + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let thread = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..expected {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            break stream;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "missing routed request");
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("loopback router: {error}"),
+                    }
+                };
+                let req = read_request(&mut stream);
+                let reply = handler(&req);
+                requests.push(req);
+                write!(
+                    stream,
+                    "HTTP/1.1 {} Test\r\nContent-Length: {}\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n{}\r\n{}",
+                    reply.status, reply.body.len(), reply.headers, reply.body
+                )
+                .unwrap();
+            }
+            requests
+        });
+        Self { url, thread }
+    }
+
+    fn finish(self) -> Vec<String> {
+        self.thread.join().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn selfservice_home_profile_products_and_manual_open() {
+    let home_html = page(
+        r#"
+        <ul class="list-group">
+          <li class="list-group-item"><b>用户名</b><a class="pull-right">2024010001</a></li>
+          <li class="list-group-item"><b>状态</b><a class="btn btn-xs btn-warning">暂停</a></li>
+        </ul>
+        <button id="manualOpen">自助复通</button>
+        <table id="w1" class="kv-grid-table">
+          <thead><tr>
+            <th>用户名</th><th>IP地址</th><th>上线时间</th><th>v4入流量</th><th>v4出流量</th>
+            <th>产品名称</th><th>计费策略</th><th>MAC地址</th><th>当前余额</th><th>操作</th>
+          </tr></thead>
+          <tbody>
+            <tr data-key="101">
+              <td data-col-seq="0">2024010001</td>
+              <td data-col-seq="1">10.10.1.2</td>
+              <td data-col-seq="3">2026-11-30 09:00:00</td>
+              <td data-col-seq="5">1.25G</td>
+              <td data-col-seq="6">240M</td>
+              <td data-col-seq="10">联通代拨测试</td>
+              <td data-col-seq="11">中国联通校园用户</td>
+              <td data-col-seq="13">aa:bb:cc:dd:ee:01</td>
+              <td data-col-seq="19">(未设置)</td>
+              <td data-col-seq="23"><a href="/home/delete?id=101&amp;user_mac=AA-BB-CC-DD-EE-01">断开</a></td>
+            </tr>
+          </tbody>
+        </table>
+        <table id="w3" class="kv-grid-table">
+          <thead><tr>
+            <th>产品名称</th><th>计费策略</th><th>已用流量</th><th>已用时长</th>
+            <th>消费额</th><th>产品余额</th><th>产品开始时间</th><th>结算日期</th><th>套餐详情</th>
+          </tr></thead>
+          <tbody>
+            <tr data-key="24">
+              <td data-col-seq="1">联通代拨测试</td>
+              <td data-col-seq="2">中国联通校园用户</td>
+              <td data-col-seq="3">128.45G</td>
+              <td data-col-seq="4">142时10分5秒</td>
+              <td data-col-seq="6">0.00</td>
+              <td data-col-seq="7">0.00</td>
+              <td data-col-seq="10">2026-11-01</td>
+              <td data-col-seq="11">2026-12-01</td>
+              <td data-col-seq="12"></td>
+            </tr>
+          </tbody>
+        </table>
+        "#,
+    );
+    let users_html = page(
+        r#"
+        <table id="w0" class="table table-bordered detail-view">
+          <tbody>
+            <tr><th>用户名</th><td>2024010001</td></tr>
+            <tr><th>姓名</th><td>测试用户</td></tr>
+            <tr><th>用户组</th><td>本科生</td></tr>
+          </tbody>
+        </table>
+        "#,
+    );
+    let mac_html = page(
+        r#"
+        <div class="kv-panel-before">
+          无感知认证<span style="color: green">开启</span>
+          <a class="btn btn-danger btn-sm" href="/user/open" title="关闭">关闭</a>
+        </div>
+        <table>
+          <thead><tr><th>#</th><th>mac地址</th><th>备注</th><th>动作</th></tr></thead>
+          <tbody>
+            <tr data-key="77">
+              <td>1</td>
+              <td>aa:bb:cc:dd:ee:01</td>
+              <td>
+                <div class="kv-editable">
+                  <button class="kv-editable-value">宿舍电脑</button>
+                  <form class="kv-editable-form" action="/user/mac-auth" method="post">
+                    <input type="hidden" name="hasEditable" value="0">
+                    <input type="hidden" name="editableIndex" value="0">
+                    <input type="hidden" name="editableKey" value="77">
+                    <input type="hidden" name="editableAttribute" value="remark">
+                    <input type="hidden" name="mac" value="aa:bb:cc:dd:ee:01">
+                  </form>
+                </div>
+              </td>
+              <td><a href="/user/delete-mac-auth?mac=aa:bb:cc:dd:ee:01">删除</a></td>
+            </tr>
+          </tbody>
+        </table>
+        "#,
+    );
+
+    let home_for_router = home_html.clone();
+    let server = RoutingServer::start(6, move |req| {
+        let target = req.split_whitespace().nth(1).unwrap_or_default();
+        if target.starts_with("/site/sso") {
+            Reply::ok("authenticated")
+        } else if req.starts_with("POST /home/manual-open") {
+            Reply::ok(r#"{"success":true,"message":"账号已复通"}"#)
+        } else if target.starts_with("/home") {
+            Reply::ok(home_for_router.clone())
+        } else if target.starts_with("/users") {
+            Reply::ok(users_html.clone())
+        } else if target.starts_with("/user/mac-auth") {
+            Reply::ok(mac_html.clone())
+        } else {
+            panic!("unexpected path: {target}");
+        }
+    });
+
+    let mut ss = client(&server.url);
+    ss.sso_login_with_password("2024010001", "private-password").await.unwrap();
+    let overview = ss.home_overview().await.unwrap();
+    assert_eq!(overview.profile.username, "2024010001");
+    assert_eq!(overview.profile.real_name, "测试用户");
+    assert_eq!(overview.profile.user_group, "本科生");
+    assert_eq!(overview.user_status, "暂停");
+    assert!(overview.can_manual_open);
+    assert_eq!(overview.sessions.len(), 1);
+    assert_eq!(overview.sessions[0].in_bytes_text, "1.25G");
+    assert_eq!(overview.sessions[0].out_bytes_text, "240M");
+    assert_eq!(overview.sessions[0].product_name, "联通代拨测试");
+    assert_eq!(overview.sessions[0].billing_policy, "中国联通校园用户");
+    assert_eq!(overview.active_products.len(), 1);
+    assert_eq!(overview.active_products[0].id, "24");
+    assert_eq!(overview.active_products[0].used_traffic, "128.45G");
+    assert_eq!(overview.active_products[0].checkout_date, "2026-12-01");
+    assert_eq!(overview.mac_auth.global_enabled, Some(true));
+    assert_eq!(overview.mac_auth.entries[0].editable_key, "77");
+    assert_eq!(overview.mac_auth.entries[0].editable_index, "0");
+
+    let open = ss.manual_open().await.unwrap();
+    assert!(open.success);
+    assert_eq!(open.message, "账号已复通");
+
+    let requests = server.finish();
+    let manual_post = requests.iter().find(|r| r.starts_with("POST /home/manual-open")).unwrap();
+    assert!(manual_post.to_ascii_lowercase().contains("x-requested-with: xmlhttprequest"));
+    assert_eq!(field(&form(manual_post), "_csrf-8800"), "tok&+=");
+}
+
+#[tokio::test]
+async fn mac_auth_global_toggle_add_and_kartik_inline_remark_update() {
+    let row_html = |enabled: bool, remark: &str| {
+        let (status_txt, link_title) = if enabled { ("开启", "关闭") } else { ("关闭", "开启") };
+        page(&format!(
+            r#"
+            <div class="kv-panel-before">
+              无感知认证<span>{status_txt}</span>
+              <a class="btn btn-sm" href="/user/open" title="{link_title}">{link_title}</a>
+            </div>
+            <table>
+              <thead><tr><th>#</th><th>mac地址</th><th>备注</th><th>动作</th></tr></thead>
+              <tbody>
+                <tr data-key="88">
+                  <td>1</td>
+                  <td>aa:bb:cc:dd:ee:01</td>
+                  <td>
+                    <div class="kv-editable">
+                      <button class="kv-editable-value">{remark}</button>
+                      <form class="kv-editable-form" action="/user/mac-auth" method="post">
+                        <input type="hidden" name="hasEditable" value="0">
+                        <input type="hidden" name="editableIndex" value="0">
+                        <input type="hidden" name="editableKey" value="88">
+                        <input type="hidden" name="editableAttribute" value="remark">
+                        <input type="hidden" name="mac" value="aa:bb:cc:dd:ee:01">
+                      </form>
+                    </div>
+                  </td>
+                  <td><a href="/user/delete-mac-auth?mac=aa:bb:cc:dd:ee:01">删除</a></td>
+                </tr>
+              </tbody>
+            </table>
+            "#
+        ))
+    };
+
+    let empty_page = page(
+        r#"
+        <div class="kv-panel-before">
+          无感知认证<span>关闭</span>
+          <a class="btn btn-sm" href="/user/open" title="开启">开启</a>
+        </div>
+        <table><thead><tr><th>#</th><th>mac地址</th><th>备注</th><th>动作</th></tr></thead><tbody></tbody></table>
+        "#,
+    );
+
+    let server = LocalServer::start(vec![
+        Reply::ok("authenticated"),
+        // toggle_global_mac_auth: GET /user/open + GET /user/mac-auth
+        Reply::ok("toggled"),
+        Reply::ok(empty_page.clone()),
+        // add_mac_auth: GET /user/mac-auth + POST /user/mac-auth + GET (verify) + GET (overview)
+        Reply::ok(empty_page),
+        Reply::ok("added"),
+        Reply::ok(row_html(false, "实验室主机")),
+        Reply::ok(row_html(false, "实验室主机")),
+        // update_mac_auth_remark: GET /user/mac-auth + POST /user/mac-auth (AJAX) + GET (overview)
+        Reply::ok(row_html(false, "实验室主机")),
+        Reply::ok(r#"{"output":"MacBook Pro","message":""}"#),
+        Reply::ok(row_html(true, "MacBook Pro")),
+    ]);
+
+    let mut ss = client(&server.url);
+    ss.sso_login_with_password("student", "private-password").await.unwrap();
+
+    // Validation rejects empty remark on add_mac_auth.
+    assert!(matches!(
+        ss.add_mac_auth("AA-BB-CC-DD-EE-01", "   ").await,
+        Err(SrunError::MacAuthFailed(_))
+    ));
+
+    let toggled = ss.toggle_global_mac_auth().await.unwrap();
+    assert_eq!(toggled.global_enabled, Some(false));
+
+    let added = ss.add_mac_auth("AA-BB-CC-DD-EE-01", "实验室主机").await.unwrap();
+    assert_eq!(added.entries.len(), 1);
+    assert_eq!(added.entries[0].remark, "实验室主机");
+
+    let updated = ss
+        .update_mac_auth_remark("aa:bb:cc:dd:ee:01", "MacBook Pro", Some("88"), Some("0"))
+        .await
+        .unwrap();
+    assert_eq!(updated.entries[0].remark, "MacBook Pro");
+    assert_eq!(updated.global_enabled, Some(true));
+
+    let requests = server.finish();
+    assert!(requests[1].starts_with("GET /user/open"));
+    assert!(requests[4].starts_with("POST /user/mac-auth"));
+    assert_eq!(field(&form(&requests[4]), "MacAuth[mac]"), "aa:bb:cc:dd:ee:01");
+    assert_eq!(field(&form(&requests[4]), "MacAuth[remark]"), "实验室主机");
+
+    let ajax = &requests[8];
+    assert!(ajax.starts_with("POST /user/mac-auth"));
+    assert!(ajax.to_ascii_lowercase().contains("x-requested-with: xmlhttprequest"));
+    let ajax_form = form(ajax);
+    assert_eq!(field(&ajax_form, "_csrf-8800"), "tok&+=");
+    assert_eq!(field(&ajax_form, "hasEditable"), "1");
+    assert_eq!(field(&ajax_form, "editableIndex"), "0");
+    assert_eq!(field(&ajax_form, "editableKey"), "88");
+    assert_eq!(field(&ajax_form, "editableAttribute"), "remark");
+    assert_eq!(field(&ajax_form, "mac"), "aa:bb:cc:dd:ee:01");
+    assert_eq!(field(&ajax_form, "remark"), "MacBook Pro");
+}
+
+#[tokio::test]
+async fn product_transfer_handles_student_and_carrier_responses() {
+    let transfer_page = page(
+        r#"
+        <form id="product-form" action="/product/change-product" method="post">
+          <label><input type="radio" name="ChangeProductForm[src]" value="24"> 联通代拨测试</label>
+          <label><input type="radio" name="ChangeProductForm[src]" value="1"> 学生包月20元</label>
+        </form>
+        <table class="table detail-view">
+          <thead><tr>
+            <th>转移前产品</th><th>转移后产品</th><th>转移日期</th><th>申请时间</th><th>转移状态</th><th>操作</th>
+          </tr></thead>
+          <tbody>
+            <tr>
+              <td>学生包月20元</td><td>学生包月30元</td><td>2026-12-01</td>
+              <td>2026-11-28 10:00:00</td><td>待生效</td><td></td>
+            </tr>
+          </tbody>
+        </table>
+        <script>var fees = {"24":"0.00","1":"10.00"};</script>
+        "#,
+    );
+
+    let server = LocalServer::start(vec![
+        Reply::ok("authenticated"),
+        Reply::ok(transfer_page.clone()),
+        Reply::ok(r#"{"24":[]}"#),
+        Reply::ok(r#"{"products":{"2":"学生包月30元","3":"按量计费"},"type":{"1":"立即生效","2":"下个周期生效"}}"#),
+        Reply::ok(transfer_page),
+        Reply::ok("submitted"),
+    ]);
+
+    let mut ss = client(&server.url);
+    ss.sso_login_with_password("student", "private-password").await.unwrap();
+
+    let overview = ss.fetch_product_transfer().await.unwrap();
+    assert_eq!(overview.products.len(), 2);
+    assert_eq!(overview.products[0].id, "24");
+    assert_eq!(overview.products[0].name, "联通代拨测试");
+    assert_eq!(overview.fees.get("1").map(String::as_str), Some("10.00"));
+    assert_eq!(overview.next_product_logs.len(), 1);
+    assert_eq!(overview.next_product_logs[0].to_product, "学生包月30元");
+
+    // Carrier product returns empty array — handled gracefully as non-transferable.
+    let carrier = ss.product_transfer_targets("24").await.unwrap();
+    assert!(!carrier.transferable);
+    assert!(carrier.targets.is_empty());
+
+    // Student product returns selectable destinations and effective modes.
+    let student_targets = ss.product_transfer_targets("1").await.unwrap();
+    assert!(student_targets.transferable);
+    assert_eq!(student_targets.targets.len(), 2);
+    assert_eq!(student_targets.targets[0].id, "2");
+    assert_eq!(student_targets.change_types.len(), 2);
+    assert_eq!(student_targets.change_types[1].id, "2");
+
+    // Same src & dst rejected before any network call.
+    assert!(ss.change_product("1", "1", "2").await.is_err());
+
+    ss.change_product("1", "2", "2").await.unwrap();
+
+    let requests = server.finish();
+    assert!(requests[2].starts_with("GET /product/product-info?id=24"));
+    assert!(requests[3].starts_with("GET /product/product-info?id=1"));
+    let post = &requests[5];
+    assert!(post.starts_with("POST /product/change-product"));
+    let post_form = form(post);
+    assert_eq!(field(&post_form, "_csrf-8800"), "tok&+=");
+    assert_eq!(field(&post_form, "ChangeProductForm[src]"), "1");
+    assert_eq!(field(&post_form, "ChangeProductForm[dst]"), "2");
+    assert_eq!(field(&post_form, "ChangeProductForm[type]"), "2");
+}
+
+#[tokio::test]
+async fn usage_details_parses_hidden_raw_bytes_seconds_and_aggregates() {
+    let detail_page_1 = page(
+        r#"
+        <div class="summary">第 1-2 条，共 12 条数据.</div>
+        <table id="w0" class="kv-grid-table">
+          <thead><tr>
+            <th>用户名</th><th>上线时间</th><th>下线时间</th><th>mac地址</th>
+            <th>IP地址</th><th>产品名称</th><th>当前余额</th>
+            <th style="display:none">总流量</th><th>总流量</th>
+            <th style="display:none">时长</th><th>时长</th><th>消费额</th>
+          </tr></thead>
+          <tbody>
+            <tr>
+              <td data-col-seq="0">student</td>
+              <td data-col-seq="1">2026-11-28 08:00:00</td>
+              <td data-col-seq="2">2026-11-28 10:00:00</td>
+              <td data-col-seq="3">AA-BB-CC-DD-EE-01</td>
+              <td data-col-seq="5">10.1.1.1</td>
+              <td data-col-seq="10">联通代拨测试</td>
+              <td data-col-seq="12">0.00</td>
+              <td data-col-seq="14" style="display: none;">1073741824</td>
+              <td data-col-seq="15">1.00G</td>
+              <td data-col-seq="16" style="display: none;">7200</td>
+              <td data-col-seq="17">2时0分0秒</td>
+              <td data-col-seq="18">0.00</td>
+            </tr>
+            <tr>
+              <td data-col-seq="0">student</td>
+              <td data-col-seq="1">2026-11-28 14:00:00</td>
+              <td data-col-seq="2">2026-11-28 15:00:00</td>
+              <td data-col-seq="3">aa:bb:cc:dd:ee:02</td>
+              <td data-col-seq="5">10.1.1.2</td>
+              <td data-col-seq="10">联通代拨测试</td>
+              <td data-col-seq="12">0.00</td>
+              <td data-col-seq="14" style="display: none;">536870912</td>
+              <td data-col-seq="15">512M</td>
+              <td data-col-seq="16" style="display: none;">3600</td>
+              <td data-col-seq="17">1时0分0秒</td>
+              <td data-col-seq="18">1.50</td>
+            </tr>
+          </tbody>
+        </table>
+        "#,
+    );
+    let detail_page_2 = page(
+        r#"
+        <div class="summary">第 11-12 条，共 12 条数据.</div>
+        <table id="w0" class="kv-grid-table">
+          <thead><tr>
+            <th>用户名</th><th>上线时间</th><th>下线时间</th><th>mac地址</th>
+            <th>IP地址</th><th>产品名称</th><th>当前余额</th>
+            <th style="display:none">总流量</th><th>总流量</th>
+            <th style="display:none">时长</th><th>时长</th><th>消费额</th>
+          </tr></thead>
+          <tbody>
+            <tr>
+              <td data-col-seq="0">student</td>
+              <td data-col-seq="1">2026-11-29 09:00:00</td>
+              <td data-col-seq="2">2026-11-29 09:30:00</td>
+              <td data-col-seq="3">aa:bb:cc:dd:ee:01</td>
+              <td data-col-seq="5">10.1.1.1</td>
+              <td data-col-seq="10">联通代拨测试</td>
+              <td data-col-seq="12">0.00</td>
+              <td data-col-seq="14" style="display: none;">268435456</td>
+              <td data-col-seq="15">256M</td>
+              <td data-col-seq="16" style="display: none;">1800</td>
+              <td data-col-seq="17">30分0秒</td>
+              <td data-col-seq="18">0.50</td>
+            </tr>
+          </tbody>
+        </table>
+        "#,
+    );
+
+    let server = LocalServer::start(vec![
+        Reply::ok("authenticated"),
+        Reply::ok(detail_page_1),
+        Reply::ok(detail_page_2),
+    ]);
+    let mut ss = client(&server.url);
+    ss.sso_login_with_password("student", "private-password").await.unwrap();
+
+    let usage = ss.fetch_usage_details(7).await.unwrap();
+    assert_eq!(usage.days, 7);
+    assert_eq!(usage.total_count, 12);
+    assert_eq!(usage.fetched_count, 3);
+    assert!(usage.truncated);
+    assert_eq!(usage.total_bytes, 1_073_741_824 + 536_870_912 + 268_435_456);
+    assert_eq!(usage.total_seconds, 7200 + 3600 + 1800);
+    assert!((usage.total_cost - 2.0).abs() < 1e-6);
+    assert_eq!(usage.daily_buckets.len(), 2);
+    assert_eq!(usage.daily_buckets[0].date, "2026-11-28");
+    assert_eq!(usage.daily_buckets[0].bytes, 1_073_741_824 + 536_870_912);
+    assert_eq!(usage.daily_buckets[0].sessions, 2);
+    assert_eq!(usage.daily_buckets[1].date, "2026-11-29");
+    assert_eq!(usage.daily_buckets[1].bytes, 268_435_456);
+    assert_eq!(usage.device_buckets.len(), 2);
+    assert_eq!(usage.device_buckets[0].mac, "aa:bb:cc:dd:ee:01");
+    assert_eq!(usage.device_buckets[0].bytes, 1_073_741_824 + 268_435_456);
+    assert_eq!(usage.device_buckets[0].sessions, 2);
+    assert_eq!(usage.device_buckets[1].mac, "aa:bb:cc:dd:ee:02");
+
+    let requests = server.finish();
+    let q1 = query(&requests[1]);
+    assert_eq!(field(&q1, "page"), "1");
+    assert!(!field(&q1, "add_time").is_empty());
+    assert!(!field(&q1, "drop_time").is_empty());
+    assert_eq!(field(&query(&requests[2]), "page"), "2");
+}
+
+#[tokio::test]
+async fn billing_parses_checkout_hidden_raw_metrics_and_payment_history() {
+    let checkout_html = page(
+        r#"
+        <div class="summary">第 1-1 条，共 1 条数据.</div>
+        <table id="w0" class="kv-grid-table">
+          <thead><tr>
+            <th>用户名</th><th>费用</th><th>实时费用</th><th>产品</th>
+            <th style="display:none">总流量</th><th>总流量</th>
+            <th style="display:none">时长</th><th>时长</th>
+          </tr></thead>
+          <tbody>
+            <tr data-key="501">
+              <td data-col-seq="1">student</td>
+              <td data-col-seq="2">0.00</td>
+              <td data-col-seq="3">0.00</td>
+              <td data-col-seq="4">联通代拨测试</td>
+              <td data-col-seq="6" style="display: none;">214748364800</td>
+              <td data-col-seq="7">200.000G</td>
+              <td data-col-seq="8" style="display: none;">360000</td>
+              <td data-col-seq="9">100时0分0秒</td>
+            </tr>
+          </tbody>
+        </table>
+        "#,
+    );
+    let pay_html = page(
+        r#"
+        <div class="summary">第 1-1 条，共 1 条数据.</div>
+        <table id="w0" class="kv-grid-table">
+          <thead><tr>
+            <th>用户名</th><th>缴费金额</th><th>产品</th><th>缴费时间</th><th>管理员</th>
+          </tr></thead>
+          <tbody>
+            <tr data-key="901">
+              <td data-col-seq="1">student</td>
+              <td data-col-seq="2">50.00</td>
+              <td data-col-seq="5">学生包月20元</td>
+              <td data-col-seq="6">2026-11-01 12:00:00</td>
+              <td data-col-seq="7">一卡通自助</td>
+            </tr>
+          </tbody>
+        </table>
+        "#,
+    );
+
+    let server = RoutingServer::start(3, move |req| {
+        let target = req.split_whitespace().nth(1).unwrap_or_default();
+        if target.starts_with("/site/sso") {
+            Reply::ok("authenticated")
+        } else if target.starts_with("/log/check-out") {
+            Reply::ok(checkout_html.clone())
+        } else if target.starts_with("/log/pay") {
+            Reply::ok(pay_html.clone())
+        } else {
+            panic!("unexpected billing path: {target}");
+        }
+    });
+
+    let mut ss = client(&server.url);
+    ss.sso_login_with_password("student", "private-password").await.unwrap();
+    let billing = ss.fetch_billing().await.unwrap();
+    assert_eq!(billing.checkouts.len(), 1);
+    assert_eq!(billing.checkouts[0].id, "501");
+    assert_eq!(billing.checkouts[0].product_name, "联通代拨测试");
+    assert_eq!(billing.checkouts[0].bytes, 214_748_364_800);
+    assert_eq!(billing.checkouts[0].seconds, 360_000);
+    assert_eq!(billing.payments.len(), 1);
+    assert_eq!(billing.payments[0].amount, "50.00");
+    assert_eq!(billing.payments[0].product_name, "学生包月20元");
+    assert_eq!(billing.payments[0].paid_at, "2026-11-01 12:00:00");
+    assert_eq!(billing.payments[0].operator, "一卡通自助");
+    server.finish();
+}
+
+#[tokio::test]
+async fn end_other_sessions_kicks_only_non_local_macs() {
+    let own = session_link("101", "AA-BB-CC-DD-EE-01");
+    let other1 = session_link("202", "AA-BB-CC-DD-EE-02");
+    let other2 = session_link("303", "AA-BB-CC-DD-EE-03");
+    let all_three = page(&format!("{own}{other1}{other2}"));
+    let after_first = page(&format!("{own}{other2}"));
+    let own_only = page(&own);
+
+    let server = LocalServer::start(vec![
+        Reply::ok("authenticated"),
+        // list_sessions
+        Reply::ok(all_three.clone()),
+        // end_session(202): home -> POST delete -> verify list
+        Reply::ok(all_three),
+        Reply::ok("success"),
+        Reply::ok(after_first.clone()),
+        // end_session(303): home -> POST delete -> verify list
+        Reply::ok(after_first),
+        Reply::ok("success"),
+        Reply::ok(own_only),
+    ]);
+
+    let mut ss = client(&server.url);
+    ss.sso_login_with_password("student", "private-password").await.unwrap();
+    assert!(matches!(
+        ss.end_other_sessions("").await,
+        Err(SrunError::MacUndetected(_))
+    ));
+    let kicked = ss.end_other_sessions("aa:bb:cc:dd:ee:01").await.unwrap();
+    assert_eq!(kicked, 2);
+
+    let requests = server.finish();
+    let posts: Vec<&String> = requests.iter().filter(|r| r.starts_with("POST /home/delete")).collect();
+    assert_eq!(posts.len(), 2);
+    assert_eq!(field(&query(posts[0]), "id"), "202");
+    assert_eq!(field(&query(posts[1]), "id"), "303");
+}
+
+#[tokio::test]
+async fn mac_auth_clear_remark_uses_dash_sentinel_and_reads_back_empty() {
+    let row_html = |remark: &str| {
+        page(&format!(
+            r#"
+            <table>
+              <thead><tr><th>#</th><th>mac地址</th><th>备注</th><th>动作</th></tr></thead>
+              <tbody>
+                <tr data-key="88">
+                  <td>1</td>
+                  <td>aa:bb:cc:dd:ee:01</td>
+                  <td>
+                    <div class="kv-editable">
+                      <button class="kv-editable-value">{remark}</button>
+                      <form class="kv-editable-form" action="/user/mac-auth" method="post">
+                        <input type="hidden" name="hasEditable" value="0">
+                        <input type="hidden" name="editableIndex" value="0">
+                        <input type="hidden" name="editableKey" value="88">
+                        <input type="hidden" name="editableAttribute" value="remark">
+                        <input type="hidden" name="mac" value="aa:bb:cc:dd:ee:01">
+                      </form>
+                    </div>
+                  </td>
+                  <td><a href="/user/delete-mac-auth?mac=aa:bb:cc:dd:ee:01">删除</a></td>
+                </tr>
+              </tbody>
+            </table>
+            "#
+        ))
+    };
+
+    let server = LocalServer::start(vec![
+        Reply::ok("authenticated"),
+        Reply::ok(row_html("旧备注")),
+        Reply::ok(r#"{"output":"-","message":""}"#),
+        Reply::ok(row_html("- × 编辑 备注")),
+    ]);
+
+    let mut ss = client(&server.url);
+    ss.sso_login_with_password("student", "private-password").await.unwrap();
+    let cleared = ss
+        .update_mac_auth_remark("aa:bb:cc:dd:ee:01", "   ", Some("88"), Some("0"))
+        .await
+        .unwrap();
+    assert_eq!(cleared.entries.len(), 1);
+    assert_eq!(cleared.entries[0].remark, "");
+
+    let requests = server.finish();
+    let ajax = &requests[2];
+    assert!(ajax.starts_with("POST /user/mac-auth"));
+    let ajax_form = form(ajax);
+    assert_eq!(field(&ajax_form, "hasEditable"), "1");
+    assert_eq!(field(&ajax_form, "editableKey"), "88");
+    assert_eq!(field(&ajax_form, "editableIndex"), "0");
+    assert_eq!(field(&ajax_form, "remark"), "-");
+}

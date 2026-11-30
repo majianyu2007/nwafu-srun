@@ -1,17 +1,32 @@
 use std::time::{Duration, SystemTime};
 
 use n0_watcher::Watcher;
-use nwafu_srun_core::keepalive::{State, Trigger};
+use nwafu_srun_core::{
+    keepalive::{State, Trigger},
+    store::{should_show_balance, Settings},
+};
 use tauri::{
     image::Image,
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::TrayIconBuilder,
     AppHandle, Manager,
 };
+use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use crate::runtime::{self, display_error, Runtime, UiResult, NETWORK_DEBOUNCE};
 
 const TRAY: &str = "srun";
+
+fn open_window(app: &AppHandle, page: Option<&str>) {
+    if let Err(error) = crate::show_main_page(app, page) {
+        if let Some(runtime) = app.try_state::<Runtime>() {
+            runtime.log_system_error(app, &error);
+            if runtime.settings().notification != "off" {
+                crate::platform::notify(app, &display_error(error));
+            }
+        }
+    }
+}
 
 pub fn init(app: &AppHandle) -> tauri::Result<()> {
     let runtime = app.state::<Runtime>();
@@ -32,15 +47,20 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
             match id {
-                "open" | "open_balance" => {
-                    if let Err(error) = crate::show_main(app) {
-                        if let Some(runtime) = app.try_state::<Runtime>() {
-                            runtime.log_system_error(app, &error);
-                            if runtime.settings().notification != "off" {
-                                crate::platform::notify(app, &display_error(error));
-                            }
-                        }
-                    }
+                "open" => {
+                    open_window(app, None);
+                    return;
+                }
+                "open_balance" => {
+                    open_window(app, Some("overview"));
+                    return;
+                }
+                "open_sessions" => {
+                    open_window(app, Some("sessions"));
+                    return;
+                }
+                "open_diagnostics" => {
+                    open_window(app, Some("diagnostics"));
                     return;
                 }
                 "quit" => {
@@ -58,11 +78,44 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
             tauri::async_runtime::spawn(async move {
                 let result = match id.as_str() {
                     "connect" => runtime.connect(&app, false).await,
+                    "force_reconnect" => runtime.connect(&app, true).await,
                     "disconnect" => runtime.disconnect(&app).await,
+                    "probe" => runtime.trigger(&app, Trigger::Manual).await,
                     "keepalive" => {
                         let mut settings = runtime.settings();
                         settings.keep_alive = !settings.keep_alive;
                         runtime.save_settings(&app, settings).await
+                    }
+                    "auth_on_open" => {
+                        let mut settings = runtime.settings();
+                        settings.authenticate_on_open = !settings.authenticate_on_open;
+                        runtime.save_settings(&app, settings).await
+                    }
+                    "copy_ip" => {
+                        let status = runtime.tray_status();
+                        if let Some(ip) = status
+                            .info
+                            .filter(|_| status.state == State::Online)
+                            .map(|i| i.ip.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                        {
+                            app.clipboard().write_text(ip).map_err(display_error)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    "copy_mac" => {
+                        let status = runtime.tray_status();
+                        if let Some(mac) = status
+                            .info
+                            .filter(|_| status.state == State::Online)
+                            .map(|i| i.mac.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                        {
+                            app.clipboard().write_text(mac).map_err(display_error)
+                        } else {
+                            Ok(())
+                        }
                     }
                     id if id.starts_with("account:") => {
                         runtime
@@ -124,6 +177,39 @@ fn format_cny(raw: &str) -> String {
     }
 }
 
+fn format_compact_num(val: f64) -> String {
+    let formatted = format!("{val:.2}");
+    formatted
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
+}
+
+fn format_data_used(used_mb: f64) -> String {
+    let val = if used_mb.is_finite() && used_mb >= 0.0 {
+        used_mb
+    } else {
+        0.0
+    };
+    if val >= 1024.0 {
+        format!("{} GB", format_compact_num(val / 1024.0))
+    } else {
+        format!("{} MB", format_compact_num(val))
+    }
+}
+
+fn resolve_tray_title(
+    settings: &Settings,
+    balance_title: Option<String>,
+    ip_title: Option<String>,
+) -> Option<String> {
+    match settings.tray_display.as_str() {
+        "icon" => None,
+        "ip" => ip_title,
+        _ => balance_title,
+    }
+}
+
 fn menu(
     app: &AppHandle,
     runtime: &Runtime,
@@ -142,6 +228,20 @@ fn menu(
     let low_balance_cutoff = status.error_code.as_deref() == Some("LOW_BALANCE_DISCONNECTED");
 
     let live_info = status.info.filter(|_| online);
+    let active_username = live_info
+        .as_ref()
+        .map(|i| i.username.as_str())
+        .filter(|u| !u.is_empty())
+        .or_else(|| {
+            active.and_then(|id| {
+                config
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == id)
+                    .map(|a| a.username.as_str())
+            })
+        })
+        .unwrap_or("");
     let status_header = match live_info.as_ref().filter(|i| !i.ip.is_empty()) {
         Some(info) => format!("{title} · {}", info.ip),
         None => title.to_string(),
@@ -154,11 +254,30 @@ fn menu(
         None::<&str>,
     )?)?;
 
+    if let Some(info) = live_info.as_ref() {
+        let formatted_usage = format_data_used(info.used_mb);
+        let usage_line = if zh {
+            format!("已用流量：{formatted_usage}")
+        } else {
+            format!("Data used: {formatted_usage}")
+        };
+        menu.append(&MenuItem::with_id(
+            app,
+            "usage",
+            &usage_line,
+            false,
+            None::<&str>,
+        )?)?;
+    }
+
     let live_balance = live_info
         .as_ref()
         .map(|i| i.balance.as_str())
-        .filter(|s| !s.is_empty());
-    let mut tray_title: Option<String> = None;
+        .filter(|s| {
+            !s.is_empty()
+                && should_show_balance(&config.settings, active_username, s, low_balance_cutoff)
+        });
+    let mut balance_title: Option<String> = None;
     let mut tooltip = format!("NWAFU Srun · {status_header}");
 
     if let Some(raw_bal) = live_balance {
@@ -185,7 +304,7 @@ fn menu(
             true,
             None::<&str>,
         )?)?;
-        tray_title = Some(if is_low {
+        balance_title = Some(if is_low {
             if zh {
                 format!("{cny} 低")
             } else {
@@ -196,7 +315,9 @@ fn menu(
         });
         tooltip = format!("NWAFU Srun · {status_header} · {balance_line}");
     } else if low_balance_cutoff {
-        if let Some(raw_bal) = status.last_balance.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(raw_bal) = status.last_balance.as_deref().filter(|s| {
+            !s.is_empty() && should_show_balance(&config.settings, active_username, s, true)
+        }) {
             let cny = format_cny(raw_bal);
             let balance_line = if zh {
                 format!("余额：{cny}（低于阈值已断开）")
@@ -213,6 +334,17 @@ fn menu(
             tooltip = format!("NWAFU Srun · {balance_line}");
         }
     }
+    let ip_title = live_info
+        .as_ref()
+        .map(|i| i.ip.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mac_value = live_info
+        .as_ref()
+        .map(|i| i.mac.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let tray_title = resolve_tray_title(&config.settings, balance_title, ip_title.clone());
     menu.append(&PredefinedMenuItem::separator(app)?)?;
 
     let connect = MenuItem::with_id(
@@ -222,6 +354,13 @@ fn menu(
         active.is_some() && !busy && !online,
         None::<&str>,
     )?;
+    let force_reconnect = MenuItem::with_id(
+        app,
+        "force_reconnect",
+        label("强制重连", "Force reconnect"),
+        active.is_some() && !busy,
+        None::<&str>,
+    )?;
     let disconnect = MenuItem::with_id(
         app,
         "disconnect",
@@ -229,6 +368,19 @@ fn menu(
         online && !busy,
         None::<&str>,
     )?;
+    let probe = MenuItem::with_id(
+        app,
+        "probe",
+        label("立即刷新状态", "Refresh status"),
+        active.is_some() && !busy,
+        None::<&str>,
+    )?;
+    menu.append(&connect)?;
+    menu.append(&force_reconnect)?;
+    menu.append(&disconnect)?;
+    menu.append(&probe)?;
+
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
     let keepalive = CheckMenuItem::with_id(
         app,
         "keepalive",
@@ -237,9 +389,16 @@ fn menu(
         config.settings.keep_alive,
         None::<&str>,
     )?;
-    menu.append(&connect)?;
-    menu.append(&disconnect)?;
+    let auth_on_open = CheckMenuItem::with_id(
+        app,
+        "auth_on_open",
+        label("打开时自动认证", "Authenticate on open"),
+        true,
+        config.settings.authenticate_on_open,
+        None::<&str>,
+    )?;
     menu.append(&keepalive)?;
+    menu.append(&auth_on_open)?;
 
     if config.accounts.len() > 1 {
         let accounts = Submenu::new(app, label("切换账号", "Switch account"), !busy)?;
@@ -257,6 +416,34 @@ fn menu(
     }
 
     menu.append(&PredefinedMenuItem::separator(app)?)?;
+    if let Some(ip) = ip_title {
+        let copy_ip_label = if zh {
+            format!("复制 IP ({ip})")
+        } else {
+            format!("Copy IP ({ip})")
+        };
+        menu.append(&MenuItem::with_id(
+            app,
+            "copy_ip",
+            &copy_ip_label,
+            true,
+            None::<&str>,
+        )?)?;
+    }
+    if let Some(mac) = mac_value {
+        let copy_mac_label = if zh {
+            format!("复制 MAC ({mac})")
+        } else {
+            format!("Copy MAC ({mac})")
+        };
+        menu.append(&MenuItem::with_id(
+            app,
+            "copy_mac",
+            &copy_mac_label,
+            true,
+            None::<&str>,
+        )?)?;
+    }
     menu.append(&MenuItem::with_id(
         app,
         "open",
@@ -264,6 +451,22 @@ fn menu(
         true,
         None::<&str>,
     )?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        "open_sessions",
+        label("设备与自服务", "Devices & self-service"),
+        true,
+        None::<&str>,
+    )?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        "open_diagnostics",
+        label("网络诊断", "Diagnostics"),
+        true,
+        None::<&str>,
+    )?)?;
+
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
     menu.append(&MenuItem::with_id(
         app,
         "quit",
@@ -352,4 +555,52 @@ fn watch_wake(app: AppHandle) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_title_honors_tray_display_and_balance_visibility() {
+        let mut settings = Settings::default();
+        // Paid account with balance_display = "auto" and tray_display = "balance".
+        assert!(should_show_balance(&settings, "2024010001", "48.60", false));
+        assert_eq!(
+            resolve_tray_title(&settings, Some("¥48.60".into()), Some("10.1.2.3".into())),
+            Some("¥48.60".into())
+        );
+
+        // 0-yuan account in "auto": balance is omitted (None), so tray_display="balance" becomes icon-only.
+        assert!(!should_show_balance(&settings, "2024010001", "0.00", false));
+        assert_eq!(
+            resolve_tray_title(&settings, None, Some("10.1.2.3".into())),
+            None
+        );
+
+        // tray_display = "ip" still displays IP even when balance is hidden.
+        settings.tray_display = "ip".into();
+        assert_eq!(
+            resolve_tray_title(&settings, None, Some("10.1.2.3".into())),
+            Some("10.1.2.3".into())
+        );
+
+        // tray_display = "icon" always suppresses menu bar title.
+        settings.tray_display = "icon".into();
+        assert_eq!(
+            resolve_tray_title(&settings, Some("¥48.60".into()), Some("10.1.2.3".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn format_data_used_formats_mb_and_gb_cleanly() {
+        assert_eq!(format_data_used(0.0), "0 MB");
+        assert_eq!(format_data_used(-5.0), "0 MB");
+        assert_eq!(format_data_used(f64::NAN), "0 MB");
+        assert_eq!(format_data_used(512.0), "512 MB");
+        assert_eq!(format_data_used(128.5), "128.5 MB");
+        assert_eq!(format_data_used(1024.0), "1 GB");
+        assert_eq!(format_data_used(18.5 * 1024.0), "18.5 GB");
+    }
 }

@@ -23,3 +23,4 @@ pub const LOGIN_INFO_RETRY_GAP: Duration = Duration::from_millis(500);
 
 pub const KICK_RETRY: usize = 2;
 pub const KICK_RETRY_GAP: Duration = Duration::from_millis(800);
+pub const BYPASS_VERIFY_DELAY: Duration = Duration::from_millis(500);

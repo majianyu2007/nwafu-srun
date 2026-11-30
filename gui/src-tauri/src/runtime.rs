@@ -1,8 +1,6 @@
-#[cfg(desktop)]
-use std::time::Duration;
 use std::{
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use nwafu_srun_core::{
@@ -10,10 +8,17 @@ use nwafu_srun_core::{
     keepalive::{Keepalive, ResultKind, State, Trigger},
     logs::{self, LogBuffer, LogEntry},
     srun::{
-        errors::ErrorFeedback, mac_equal, BindOptions, LoginInfo, MacAuthEntry,
-        SelfServiceClient, SessionInfo, SrunClient, SrunError,
+        bind::NetworkOptions,
+        errors::ErrorFeedback,
+        mac_equal,
+        selfservice::{
+            BillingOverview, BypassReport, HomeOverview, MacAuthOverview, ManualOpenResult,
+            ProductTransferOverview, ProductTransferTargets, UsageAnalytics,
+        },
+        BindOptions, LoginInfo, MacAuthEntry, SelfServiceClient, SessionInfo, SrunClient,
+        SrunError,
     },
-    store::{Account, GuiConfig, Settings, Store},
+    store::{default_device_remark, Account, GuiConfig, Settings, Store},
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -32,6 +37,7 @@ pub struct Snapshot {
     logs: Vec<LogEntry>,
     can_import: bool,
     desktop: bool,
+    device_name: String,
     error: Option<String>,
     error_feedback: Option<ErrorFeedback>,
 }
@@ -173,11 +179,31 @@ impl Runtime {
             .as_ref()
             .map(|i| i.ip.clone())
             .unwrap_or_default();
+        let username = data
+            .info
+            .as_ref()
+            .map(|i| i.username.as_str())
+            .filter(|u| !u.is_empty())
+            .or_else(|| data.store.active_account().map(|a| a.username.as_str()))
+            .unwrap_or("");
+        let low_balance_cutoff = data
+            .error_feedback
+            .as_ref()
+            .is_some_and(|fb| fb.code == "LOW_BALANCE_DISCONNECTED");
         let balance = data
             .info
             .as_ref()
-            .filter(|i| !i.balance.is_empty())
-            .map(|i| i.balance.clone())
+            .map(|i| i.balance.as_str())
+            .filter(|s| {
+                !s.is_empty()
+                    && nwafu_srun_core::store::should_show_balance(
+                        &data.store.config().settings,
+                        username,
+                        s,
+                        low_balance_cutoff,
+                    )
+            })
+            .map(str::to_owned)
             .unwrap_or_default();
         let locale = data.store.config().settings.locale.clone();
         (enabled, state, ip, balance, locale)
@@ -214,6 +240,7 @@ impl Runtime {
             logs: data.logs.snapshot(),
             can_import: data.store.can_import(),
             desktop: cfg!(desktop),
+            device_name: default_device_remark(),
             error: data.error.clone(),
             error_feedback: data.error_feedback.clone(),
         }
@@ -329,12 +356,13 @@ impl Runtime {
             }
             let password = data.store.password(&account.id).map_err(display_error)?;
             let password_secret = password.clone().unwrap_or_default();
+            let net_opts = network_options(&data.store.config().settings);
             let client = match data.client.take() {
                 Some(mut c) => {
                     c.password = password_secret.clone();
                     Ok(c)
                 }
-                None => Self::portal(&account, password),
+                None => Self::portal(&account, password, net_opts),
             };
             if manual_auth && password_secret.is_empty() {
                 return Err("Missing account password".into());
@@ -365,10 +393,11 @@ impl Runtime {
 
         let work = async {
             match client {
-                Err(error) => (None, CheckOutcome::Err(error)),
+                Err(error) => (None, CheckOutcome::Err(error), None),
                 Ok(mut client) => {
                     let status = client.get_login_info().await;
                     let should_force_relogin = force || (account.force && manual_auth);
+                    let mut logged_in = false;
                     let result = match status {
                         Ok(info) if info.username != account.username => {
                             if authenticate && should_force_relogin {
@@ -387,6 +416,7 @@ impl Runtime {
                                             tokio::time::sleep(client.timing.logout_settle).await;
                                         }
                                         client.ip.clear();
+                                        logged_in = true;
                                         client.log_in().await
                                     }
                                     Err(error) => Err(error),
@@ -406,6 +436,7 @@ impl Runtime {
                                         tokio::time::sleep(client.timing.logout_settle).await;
                                     }
                                     client.ip.clear();
+                                    logged_in = true;
                                     client.log_in().await
                                 }
                                 Err(error) => Err(error),
@@ -416,6 +447,7 @@ impl Runtime {
                         {
                             self.reconnecting(app, start_revision);
                             client.ip.clear();
+                            logged_in = true;
                             client.log_in().await
                         }
                         other => other,
@@ -446,7 +478,12 @@ impl Runtime {
                         }
                         Err(error) => CheckOutcome::Err(error),
                     };
-                    (Some(client), outcome)
+                    let bypass = if logged_in && account.bypass && matches!(&outcome, CheckOutcome::Online(_)) {
+                        Some(Self::bypass_account(&account, &mut client, account.all).await)
+                    } else {
+                        None
+                    };
+                    (Some(client), outcome, bypass)
                 }
             }
         };
@@ -463,7 +500,7 @@ impl Runtime {
                 }
             }
         };
-        let Some((client, result)) = outcome else {
+        let Some((client, result, bypass)) = outcome else {
             {
                 let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
                 restore_if_stuck(&mut data);
@@ -585,7 +622,23 @@ impl Runtime {
                     data.last_balance = Some(info.balance.clone());
                 }
                 data.info = Some(info);
-                (None, None, Ok(()))
+                let error = match bypass {
+                    Some(Ok(report)) => {
+                        data.logs.push("auth", &format!("bypass: removed {} target session(s)", report.kicked));
+                        report.warning.map(SrunError::MacAuthFailed)
+                    }
+                    Some(Err(error)) => Some(error),
+                    None => None,
+                };
+                if let Some(error) = error {
+                    let mut feedback = error.to_feedback();
+                    feedback.message = redact_err(&error, &password_secret);
+                    data.logs.push("error", &feedback.message);
+                    let message = feedback.message.clone();
+                    (Some(message.clone()), Some(feedback), Err(message))
+                } else {
+                    (None, None, Ok(()))
+                }
             }
             CheckOutcome::LowBalanceLogoutFailed {
                 info,
@@ -714,12 +767,22 @@ impl Runtime {
         }
     }
 
-    fn portal(account: &Account, password: Option<String>) -> Result<SrunClient, SrunError> {
-        let mut client = SrunClient::new(
+    fn current_network_options(&self) -> NetworkOptions {
+        let data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
+        network_options(&data.store.config().settings)
+    }
+
+    fn portal(
+        account: &Account,
+        password: Option<String>,
+        network: NetworkOptions,
+    ) -> Result<SrunClient, SrunError> {
+        let mut client = SrunClient::new_with_options(
             &account.username,
             password.unwrap_or_default(),
             &account.acid,
             account.bind.clone(),
+            network,
         )?;
         client.logout_mode.clone_from(&account.logout_mode);
         Ok(client)
@@ -739,16 +802,14 @@ impl Runtime {
         let _operation = self.0.operation.lock().await;
         let (account, password) = self.require_auth()?;
         let secret = password.clone().unwrap_or_default();
-        let cached = self
-            .0
-            .data
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .client
-            .take();
+        let (cached, net_opts) = {
+            let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
+            let opts = network_options(&data.store.config().settings);
+            (data.client.take(), opts)
+        };
         let mut portal = match cached {
             Some(client) => client,
-            None => Self::portal(&account, password)
+            None => Self::portal(&account, password, net_opts)
                 .map_err(|e| redact_err(e, &secret))?,
         };
         let status = portal.get_login_info().await;
@@ -783,11 +844,65 @@ impl Runtime {
         Ok(())
     }
 
+    async fn bypass_account(
+        account: &Account,
+        portal: &mut SrunClient,
+        all: bool,
+    ) -> Result<BypassReport, SrunError> {
+        let mac = if all {
+            String::new()
+        } else {
+            portal.ensure_mac().await.ok_or_else(|| SrunError::MacUndetected(
+                "sign in before running bypass on this device".into()))?
+        };
+        let mut service = SelfServiceClient::new_with_options(
+            account.bind.clone(),
+            portal.network_options().clone(),
+        )?;
+        service.sso_login_with_password(&account.username, &portal.password).await?;
+        service.bypass(&mac, account.bypass_retries).await
+    }
+
+    pub async fn bypass(&self, app: &AppHandle, all: bool) -> UiResult<BypassReport> {
+        let _operation = self.0.operation.lock().await;
+        let (account, password) = self.require_auth()?;
+        let secret = password.ok_or_else(|| "Missing account password".to_string())?;
+        let net_opts = self.current_network_options();
+        let mut portal = Self::portal(&account, Some(secret.clone()), net_opts)
+            .map_err(|error| redact_err(error, &secret))?;
+        if !all {
+            let info = portal.get_login_info().await.map_err(|error| redact_err(error, &secret))?;
+            if info.username != account.username {
+                return Err("This device is signed in with a different account".into());
+            }
+        }
+        let result = Self::bypass_account(&account, &mut portal, all).await;
+        let result = match result {
+            Ok(mut report) => {
+                report.warning = report.warning.map(|warning| redact_err(warning, &secret));
+                let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
+                data.logs.push("auth", &format!("bypass: removed {} target session(s)", report.kicked));
+                if let Some(warning) = &report.warning {
+                    data.logs.push("warning", warning);
+                }
+                Ok(report)
+            }
+            Err(error) => {
+                let message = redact_err(error, &secret);
+                self.0.data.lock().unwrap_or_else(|e| e.into_inner()).logs.push("error", &message);
+                Err(message)
+            }
+        };
+        self.publish(app);
+        result
+    }
+
     async fn self_service(&self) -> UiResult<(SelfServiceClient, String)> {
         let (account, password) = self.require_auth()?;
         let password = password.ok_or_else(|| "Missing account password".to_string())?;
-        let mut client =
-            SelfServiceClient::new(account.bind).map_err(|e| redact_err(e, &password))?;
+        let net_opts = self.current_network_options();
+        let mut client = SelfServiceClient::new_with_options(account.bind, net_opts)
+            .map_err(|e| redact_err(e, &password))?;
         client
             .sso_login_with_password(&account.username, &password)
             .await
@@ -861,12 +976,48 @@ impl Runtime {
         Ok(())
     }
 
+    pub async fn end_other_sessions(&self, app: &AppHandle) -> UiResult<usize> {
+        let _operation = self.0.operation.lock().await;
+        let own_mac = {
+            let data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
+            data.info
+                .as_ref()
+                .map(|info| info.mac.trim().to_owned())
+                .filter(|mac| !mac.is_empty())
+        }
+        .ok_or_else(|| "Local MAC unavailable; refresh connection status first".to_string())?;
+        let (client, secret) = self.self_service().await?;
+        let count = client
+            .end_other_sessions(&own_mac)
+            .await
+            .map_err(|e| redact_err(e, &secret))?;
+        if count > 0 {
+            self.0
+                .data
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .logs
+                .push("auth", "sessions_other_ended");
+        }
+        self.publish(app);
+        Ok(count)
+    }
+
     pub async fn set_mac_auth(&self, app: &AppHandle, enabled: bool) -> UiResult {
         let _operation = self.0.operation.lock().await;
         let (account, password) = self.require_auth()?;
         let password = password.ok_or_else(|| "Missing account password".to_string())?;
-        let mut client =
-            Self::portal(&account, Some(password.clone())).map_err(|e| redact_err(e, &password))?;
+        let device_name = default_device_remark();
+        let (net_opts, remark) = {
+            let data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
+            let settings = &data.store.config().settings;
+            (
+                network_options(settings),
+                settings.effective_mac_auth_remark(&device_name).to_owned(),
+            )
+        };
+        let mut client = Self::portal(&account, Some(password.clone()), net_opts)
+            .map_err(|e| redact_err(e, &password))?;
         let info = client
             .get_login_info()
             .await
@@ -875,7 +1026,7 @@ impl Runtime {
             return Err("This device is signed in with a different account".into());
         }
         if enabled {
-            client.bind_mac_auth("NWAFU Srun").await
+            client.bind_mac_auth(&remark).await
         } else {
             client.unbind_mac_auth().await
         }
@@ -888,6 +1039,177 @@ impl Runtime {
             .push("auth", if enabled { "mac_bound" } else { "mac_unbound" });
         self.publish(app);
         Ok(())
+    }
+
+    pub async fn unbind_mac_auth(&self, app: &AppHandle, mac: &str) -> UiResult {
+        let _operation = self.0.operation.lock().await;
+        let (client, secret) = self.self_service().await?;
+        client
+            .unbind_mac_auth(mac)
+            .await
+            .map_err(|e| redact_err(e, &secret))?;
+        self.0
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .logs
+            .push("auth", "mac_unbound");
+        self.publish(app);
+        Ok(())
+    }
+
+    pub async fn selfservice_home(&self) -> UiResult<HomeOverview> {
+        let _operation = self.0.operation.lock().await;
+        let (client, secret) = self.self_service().await?;
+        client
+            .home_overview()
+            .await
+            .map_err(|e| redact_err(e, &secret))
+    }
+
+    pub async fn selfservice_manual_open(&self, app: &AppHandle) -> UiResult<ManualOpenResult> {
+        let _operation = self.0.operation.lock().await;
+        let (client, secret) = self.self_service().await?;
+        let mut res = client
+            .manual_open()
+            .await
+            .map_err(|e| redact_err(e, &secret))?;
+        res.message = logs::redact_with_secrets(&res.message, &[&secret]);
+        if res.success {
+            self.0
+                .data
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .logs
+                .push("auth", "account_reopened");
+            self.publish(app);
+        }
+        Ok(res)
+    }
+
+    pub async fn mac_auth_toggle_global(&self, app: &AppHandle) -> UiResult<MacAuthOverview> {
+        let _operation = self.0.operation.lock().await;
+        let (client, secret) = self.self_service().await?;
+        let overview = client
+            .toggle_global_mac_auth()
+            .await
+            .map_err(|e| redact_err(e, &secret))?;
+        self.0
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .logs
+            .push("auth", "mac_auth_global_toggled");
+        self.publish(app);
+        Ok(overview)
+    }
+
+    pub async fn mac_auth_add(
+        &self,
+        app: &AppHandle,
+        mac: &str,
+        remark: &str,
+    ) -> UiResult<MacAuthOverview> {
+        let _operation = self.0.operation.lock().await;
+        let (client, secret) = self.self_service().await?;
+        let overview = client
+            .add_mac_auth(mac, remark)
+            .await
+            .map_err(|e| redact_err(e, &secret))?;
+        self.0
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .logs
+            .push("auth", "mac_bound");
+        self.publish(app);
+        Ok(overview)
+    }
+
+    pub async fn mac_auth_update_remark(
+        &self,
+        app: &AppHandle,
+        mac: &str,
+        remark: &str,
+        editable_key: Option<&str>,
+        editable_index: Option<&str>,
+    ) -> UiResult<MacAuthOverview> {
+        let _operation = self.0.operation.lock().await;
+        let (client, secret) = self.self_service().await?;
+        let overview = client
+            .update_mac_auth_remark(mac, remark, editable_key, editable_index)
+            .await
+            .map_err(|e| redact_err(e, &secret))?;
+        self.0
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .logs
+            .push("auth", "mac_remark_updated");
+        self.publish(app);
+        Ok(overview)
+    }
+
+    pub async fn selfservice_products(&self) -> UiResult<ProductTransferOverview> {
+        let _operation = self.0.operation.lock().await;
+        let (client, secret) = self.self_service().await?;
+        client
+            .fetch_product_transfer()
+            .await
+            .map_err(|e| redact_err(e, &secret))
+    }
+
+    pub async fn selfservice_product_targets(
+        &self,
+        src_id: &str,
+    ) -> UiResult<ProductTransferTargets> {
+        let _operation = self.0.operation.lock().await;
+        let (client, secret) = self.self_service().await?;
+        client
+            .product_transfer_targets(src_id)
+            .await
+            .map_err(|e| redact_err(e, &secret))
+    }
+
+    pub async fn selfservice_change_product(
+        &self,
+        app: &AppHandle,
+        src_id: &str,
+        dst_id: &str,
+        change_type: &str,
+    ) -> UiResult {
+        let _operation = self.0.operation.lock().await;
+        let (client, secret) = self.self_service().await?;
+        client
+            .change_product(src_id, dst_id, change_type)
+            .await
+            .map_err(|e| redact_err(e, &secret))?;
+        self.0
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .logs
+            .push("auth", "product_changed");
+        self.publish(app);
+        Ok(())
+    }
+
+    pub async fn selfservice_usage(&self, days: u32) -> UiResult<UsageAnalytics> {
+        let _operation = self.0.operation.lock().await;
+        let (client, secret) = self.self_service().await?;
+        client
+            .fetch_usage_details(days)
+            .await
+            .map_err(|e| redact_err(e, &secret))
+    }
+
+    pub async fn selfservice_billing(&self) -> UiResult<BillingOverview> {
+        let _operation = self.0.operation.lock().await;
+        let (client, secret) = self.self_service().await?;
+        client
+            .fetch_billing()
+            .await
+            .map_err(|e| redact_err(e, &secret))
     }
 
     pub async fn update_account(
@@ -924,27 +1246,33 @@ impl Runtime {
 
     pub async fn save_settings(&self, app: &AppHandle, settings: Settings) -> UiResult {
         let previous = self.settings();
-        let keepalive_changed = previous.keep_alive != settings.keep_alive
-            || previous.poll_secs != settings.poll_secs
-            || previous.off_campus != settings.off_campus
-            || previous.retries != settings.retries;
-        let balance_cutoff_armed = settings.disconnect_on_low_balance
-            && settings.low_balance.is_some()
-            && (!previous.disconnect_on_low_balance || previous.low_balance != settings.low_balance);
-        let balance_cutoff_relaxed = (!settings.disconnect_on_low_balance
-            && previous.disconnect_on_low_balance)
-            || (settings.low_balance.is_none() && previous.low_balance.is_some())
-            || matches!(
-                (previous.low_balance, settings.low_balance),
-                (Some(prev), Some(next)) if next < prev
-            );
         // Persist & validate first inside fast lock, then apply OS autostart outside lock.
-        let currently_online = {
+        let (saved, keepalive_changed, network_changed, balance_cutoff_armed, currently_online) = {
             let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
             data.store
-                .save_settings(settings.clone())
+                .save_settings(settings)
                 .map_err(display_error)?;
-            if !previous.keep_alive && settings.keep_alive {
+            let saved = data.store.config().settings.clone();
+            let keepalive_changed = previous.keep_alive != saved.keep_alive
+                || previous.poll_secs != saved.poll_secs
+                || previous.off_campus != saved.off_campus
+                || previous.retries != saved.retries;
+            let network_changed = previous.portal_url != saved.portal_url
+                || previous.selfservice_url != saved.selfservice_url
+                || previous.campus_dns != saved.campus_dns
+                || previous.request_timeout_secs != saved.request_timeout_secs
+                || previous.bypass_system_proxy != saved.bypass_system_proxy;
+            let balance_cutoff_armed = saved.disconnect_on_low_balance
+                && saved.low_balance.is_some()
+                && (!previous.disconnect_on_low_balance || previous.low_balance != saved.low_balance);
+            let balance_cutoff_relaxed = (!saved.disconnect_on_low_balance
+                && previous.disconnect_on_low_balance)
+                || (saved.low_balance.is_none() && previous.low_balance.is_some())
+                || matches!(
+                    (previous.low_balance, saved.low_balance),
+                    (Some(prev), Some(next)) if next < prev
+                );
+            if !previous.keep_alive && saved.keep_alive {
                 data.machine.resume();
             }
             if balance_cutoff_relaxed
@@ -958,21 +1286,33 @@ impl Runtime {
                 data.error = None;
                 data.error_feedback = None;
             }
-            if keepalive_changed {
+            if network_changed {
+                data.client = None;
+            }
+            if keepalive_changed || network_changed {
                 data.revision = data.revision.wrapping_add(1);
             }
-            data.machine.state() == State::Online
+            (
+                saved,
+                keepalive_changed,
+                network_changed,
+                balance_cutoff_armed,
+                data.machine.state() == State::Online,
+            )
         };
-        if let Err(error) = crate::platform::set_autostart(app, &previous, &settings) {
+        if let Err(error) = crate::platform::set_autostart(app, &previous, &saved) {
             let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
             let _ = data.store.save_settings(previous);
+            if network_changed {
+                data.client = None;
+            }
             return Err(error);
         }
-        if keepalive_changed {
+        if keepalive_changed || network_changed {
             self.bump_cancel();
         }
         self.changed(app);
-        if previous.keep_alive != settings.keep_alive && settings.keep_alive {
+        if previous.keep_alive != saved.keep_alive && saved.keep_alive {
             let runtime = self.clone();
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -985,7 +1325,7 @@ impl Runtime {
                 let _ = runtime.trigger(&app, Trigger::Manual).await;
             });
         }
-        if !previous.auto_sync_cli && settings.auto_sync_cli {
+        if !previous.auto_sync_cli && saved.auto_sync_cli {
             let result = Self::sync_cli(
                 &self
                     .0
@@ -1013,21 +1353,47 @@ impl Runtime {
     }
 
     pub async fn diagnostics(&self) -> Vec<diagnostics::DiagnosticResult> {
-        let bind = self
-            .0
+        let (bind, net_opts) = {
+            let data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
+            let bind = data
+                .store
+                .active_account()
+                .map(|account| account.bind.clone())
+                .unwrap_or_else(BindOptions::default);
+            let net_opts = network_options(&data.store.config().settings);
+            (bind, net_opts)
+        };
+        diagnostics::run_with_options(&bind, &net_opts).await
+    }
+
+    pub fn proxy_rules(&self, client: &str) -> UiResult<String> {
+        let net_opts = self.current_network_options();
+        diagnostics::proxy_rules_for(client, &net_opts)
+    }
+
+    pub fn clear_logs(&self, app: &AppHandle) {
+        self.0
             .data
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .store
-            .active_account()
-            .map(|account| account.bind.clone())
-            .unwrap_or_else(BindOptions::default);
-        diagnostics::run(&bind).await
+            .logs
+            .clear();
+        self.publish(app);
     }
 
     #[cfg(target_os = "android")]
     pub fn service_stopped(&self, app: &AppHandle) {
         self.log_warning(app, "Android foreground service stopped by system");
+    }
+}
+
+fn network_options(settings: &Settings) -> NetworkOptions {
+    NetworkOptions {
+        portal_url: settings.portal_url.clone(),
+        selfservice_url: settings.selfservice_url.clone(),
+        campus_dns: settings.campus_dns.clone(),
+        timeout: Duration::from_secs(settings.request_timeout_secs.clamp(3, 60)),
+        bypass_system_proxy: settings.bypass_system_proxy,
     }
 }
 

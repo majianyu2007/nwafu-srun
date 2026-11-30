@@ -10,12 +10,16 @@ mod runtime;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use nwafu_srun_core::{
-    diagnostics::{self, DiagnosticResult},
+    diagnostics::DiagnosticResult,
     keepalive::Trigger,
+    srun::selfservice::{
+        BillingOverview, BypassReport, HomeOverview, MacAuthOverview, ManualOpenResult,
+        ProductTransferOverview, ProductTransferTargets, UsageAnalytics,
+    },
     store::{Account, Settings, Store},
 };
 #[cfg(desktop)]
-use tauri::RunEvent;
+use tauri::{Emitter, RunEvent};
 use tauri::{AppHandle, Manager, WebviewWindowBuilder};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_deep_link::DeepLinkExt;
@@ -144,6 +148,20 @@ async fn end_all_sessions(app: AppHandle, runtime: tauri::State<'_, Runtime>) ->
 }
 
 #[tauri::command]
+async fn end_other_sessions(app: AppHandle, runtime: tauri::State<'_, Runtime>) -> UiResult<usize> {
+    runtime.end_other_sessions(&app).await
+}
+
+#[tauri::command]
+async fn bypass(
+    app: AppHandle,
+    runtime: tauri::State<'_, Runtime>,
+    all: bool,
+) -> UiResult<BypassReport> {
+    runtime.bypass(&app, all).await
+}
+
+#[tauri::command]
 async fn set_mac_auth(
     app: AppHandle,
     runtime: tauri::State<'_, Runtime>,
@@ -153,13 +171,119 @@ async fn set_mac_auth(
 }
 
 #[tauri::command]
+async fn unbind_mac_auth(
+    app: AppHandle,
+    runtime: tauri::State<'_, Runtime>,
+    mac: String,
+) -> UiResult {
+    runtime.unbind_mac_auth(&app, &mac).await
+}
+
+#[tauri::command]
+async fn selfservice_home(runtime: tauri::State<'_, Runtime>) -> UiResult<HomeOverview> {
+    runtime.selfservice_home().await
+}
+
+#[tauri::command]
+async fn selfservice_manual_open(
+    app: AppHandle,
+    runtime: tauri::State<'_, Runtime>,
+) -> UiResult<ManualOpenResult> {
+    runtime.selfservice_manual_open(&app).await
+}
+
+#[tauri::command]
+async fn mac_auth_toggle_global(
+    app: AppHandle,
+    runtime: tauri::State<'_, Runtime>,
+) -> UiResult<MacAuthOverview> {
+    runtime.mac_auth_toggle_global(&app).await
+}
+
+#[tauri::command]
+async fn mac_auth_add(
+    app: AppHandle,
+    runtime: tauri::State<'_, Runtime>,
+    mac: String,
+    remark: String,
+) -> UiResult<MacAuthOverview> {
+    runtime.mac_auth_add(&app, &mac, &remark).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn mac_auth_update_remark(
+    app: AppHandle,
+    runtime: tauri::State<'_, Runtime>,
+    mac: String,
+    remark: String,
+    editable_key: Option<String>,
+    editable_index: Option<String>,
+) -> UiResult<MacAuthOverview> {
+    runtime
+        .mac_auth_update_remark(
+            &app,
+            &mac,
+            &remark,
+            editable_key.as_deref(),
+            editable_index.as_deref(),
+        )
+        .await
+}
+
+#[tauri::command]
+async fn selfservice_products(
+    runtime: tauri::State<'_, Runtime>,
+) -> UiResult<ProductTransferOverview> {
+    runtime.selfservice_products().await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn selfservice_product_targets(
+    runtime: tauri::State<'_, Runtime>,
+    src_id: String,
+) -> UiResult<ProductTransferTargets> {
+    runtime.selfservice_product_targets(&src_id).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn selfservice_change_product(
+    app: AppHandle,
+    runtime: tauri::State<'_, Runtime>,
+    src_id: String,
+    dst_id: String,
+    change_type: String,
+) -> UiResult {
+    runtime
+        .selfservice_change_product(&app, &src_id, &dst_id, &change_type)
+        .await
+}
+
+#[tauri::command]
+async fn selfservice_usage(
+    runtime: tauri::State<'_, Runtime>,
+    days: u32,
+) -> UiResult<UsageAnalytics> {
+    runtime.selfservice_usage(days).await
+}
+
+#[tauri::command]
+async fn selfservice_billing(runtime: tauri::State<'_, Runtime>) -> UiResult<BillingOverview> {
+    runtime.selfservice_billing().await
+}
+
+#[tauri::command]
 async fn diagnostics(runtime: tauri::State<'_, Runtime>) -> UiResult<Vec<DiagnosticResult>> {
     Ok(runtime.diagnostics().await)
 }
 
 #[tauri::command]
-fn proxy_rules(client: String) -> UiResult<String> {
-    diagnostics::proxy_rules(&client)
+fn proxy_rules(runtime: tauri::State<'_, Runtime>, client: String) -> UiResult<String> {
+    runtime.proxy_rules(&client)
+}
+
+#[tauri::command]
+fn clear_logs(app: AppHandle, runtime: tauri::State<'_, Runtime>) {
+    runtime.clear_logs(&app);
 }
 
 #[tauri::command]
@@ -178,15 +302,45 @@ fn set_macos_dock_visible(app: &AppHandle, visible: bool) {
 }
 
 fn show_main(app: &AppHandle) -> UiResult {
+    #[cfg(desktop)]
+    {
+        show_main_page(app, None)
+    }
+    #[cfg(not(desktop))]
+    {
+        if let Some(window) = app.get_webview_window("main") {
+            window.show().map_err(display_error)?;
+            return window.set_focus().map_err(display_error);
+        }
+        let config = app
+            .config()
+            .app
+            .windows
+            .first()
+            .expect("configured main window");
+        let window = WebviewWindowBuilder::from_config(app, config)
+            .and_then(WebviewWindowBuilder::build)
+            .map_err(display_error)?;
+        let _ = window.set_focus();
+        Ok(())
+    }
+}
+
+#[cfg(desktop)]
+pub fn show_main_page(app: &AppHandle, page: Option<&str>) -> UiResult {
+    let page = page.filter(|p| matches!(*p, "overview" | "sessions" | "diagnostics" | "settings"));
     #[cfg(target_os = "macos")]
     set_macos_dock_visible(app, true);
     if let Some(window) = app.get_webview_window("main") {
-        #[cfg(desktop)]
         let _ = window.unminimize();
         window.show().map_err(display_error)?;
         #[cfg(target_os = "macos")]
         let _ = app.show();
-        return window.set_focus().map_err(display_error);
+        window.set_focus().map_err(display_error)?;
+        if let Some(page) = page {
+            let _ = app.emit("srun:navigate", page);
+        }
+        return Ok(());
     }
     let config = app
         .config()
@@ -194,9 +348,13 @@ fn show_main(app: &AppHandle) -> UiResult {
         .windows
         .first()
         .expect("configured main window");
-    let window = WebviewWindowBuilder::from_config(app, config)
-        .and_then(WebviewWindowBuilder::build)
-        .map_err(display_error)?;
+    let mut builder = WebviewWindowBuilder::from_config(app, config).map_err(display_error)?;
+    if let Some(page) = page {
+        builder = builder.initialization_script(&format!(
+            "if (!window.location.hash) {{ window.location.hash = '#{page}'; }}"
+        ));
+    }
+    let window = builder.build().map_err(display_error)?;
     #[cfg(target_os = "macos")]
     let _ = app.show();
     let _ = window.set_focus();
@@ -304,9 +462,23 @@ pub fn run() {
             sessions,
             end_session,
             end_all_sessions,
+            end_other_sessions,
+            bypass,
             set_mac_auth,
+            unbind_mac_auth,
+            selfservice_home,
+            selfservice_manual_open,
+            mac_auth_toggle_global,
+            mac_auth_add,
+            mac_auth_update_remark,
+            selfservice_products,
+            selfservice_product_targets,
+            selfservice_change_product,
+            selfservice_usage,
+            selfservice_billing,
             diagnostics,
             proxy_rules,
+            clear_logs,
             copy_text
         ])
         .setup(|app| {
