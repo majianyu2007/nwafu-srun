@@ -19,7 +19,7 @@
 
   const snapshot = $derived($runtime.snapshot);
   const theme = $derived(snapshot?.config.settings.theme ?? 'system');
-  const feedback = $derived(snapshot?.error_feedback ?? null);
+  const feedback = $derived($runtime.error && $runtime.error !== snapshot?.error ? null : snapshot?.error_feedback ?? null);
   const error = $derived($runtime.error ?? snapshot?.error ?? null);
   const currentState = $derived(snapshot?.state ?? 'stopped');
   const tone = $derived(stateTone(currentState));

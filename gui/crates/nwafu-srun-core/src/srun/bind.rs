@@ -104,8 +104,7 @@ pub fn build_http_client(
         target_os = "fuchsia",
         target_os = "linux",
         target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd"
+        target_os = "ios"
     ))]
     if !norm.interface.is_empty() {
         builder = builder.interface(&norm.interface);

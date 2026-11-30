@@ -165,6 +165,7 @@ async fn copy_text(app: AppHandle, text: String) -> UiResult {
 
 fn show_main(app: &AppHandle) -> UiResult {
     if let Some(window) = app.get_webview_window("main") {
+        #[cfg(desktop)]
         let _ = window.unminimize();
         window.show().map_err(display_error)?;
         return window.set_focus().map_err(display_error);

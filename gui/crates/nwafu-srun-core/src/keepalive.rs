@@ -57,7 +57,7 @@ pub struct Settlement {
     pub reconnected: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Keepalive {
     state: State,
     unreachable: u8,

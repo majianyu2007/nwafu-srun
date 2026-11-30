@@ -15,7 +15,7 @@ use nwafu_srun_core::{
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{watch, Mutex as AsyncMutex, Notify};
 
 pub type UiResult<T = ()> = Result<T, String>;
 
@@ -80,11 +80,12 @@ struct Inner {
     operation: AsyncMutex<()>,
     data: Mutex<Data>,
     reschedule: Notify,
-    cancel: Notify,
+    cancel: watch::Sender<u64>,
 }
 
 impl Runtime {
     pub fn new(store: Store) -> Self {
+        let (cancel, _) = watch::channel(0u64);
         Self(Arc::new(Inner {
             operation: AsyncMutex::new(()),
             data: Mutex::new(Data {
@@ -99,8 +100,12 @@ impl Runtime {
                 revision: 0,
             }),
             reschedule: Notify::new(),
-            cancel: Notify::new(),
+            cancel,
         }))
+    }
+
+    fn bump_cancel(&self) {
+        self.0.cancel.send_modify(|gen| *gen = gen.wrapping_add(1));
     }
 
     pub fn settings(&self) -> Settings {
@@ -226,7 +231,7 @@ impl Runtime {
     }
 
     pub async fn connect(&self, app: &AppHandle, force: bool) -> UiResult {
-        self.0.cancel.notify_waiters();
+        self.bump_cancel();
         self.check(app, Trigger::Manual, true, force, None).await
     }
 
@@ -239,7 +244,18 @@ impl Runtime {
         revision: Option<u64>,
     ) -> UiResult {
         let _operation = self.0.operation.lock().await;
-        let (account, password_secret, client, authenticate, status_only, paused, start_revision) = {
+        let (
+            account,
+            password_secret,
+            client,
+            authenticate,
+            status_only,
+            paused,
+            start_revision,
+            prev_machine,
+            mut cancel_rx,
+            cancel_gen,
+        ) = {
             let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
             if revision.is_some_and(|rev| rev != data.revision) {
                 return Ok(());
@@ -284,11 +300,14 @@ impl Runtime {
             if manual_auth && password_secret.is_empty() {
                 return Err("Missing account password".into());
             }
+            let prev_machine = data.machine.clone();
             if !paused {
                 data.machine.begin(trigger);
             }
             data.error = None;
             data.error_feedback = None;
+            let cancel_rx = self.0.cancel.subscribe();
+            let cancel_gen = *cancel_rx.borrow();
             (
                 account,
                 password_secret,
@@ -297,6 +316,9 @@ impl Runtime {
                 status_only,
                 paused,
                 data.revision,
+                prev_machine,
+                cancel_rx,
+                cancel_gen,
             )
         };
         self.publish(app);
@@ -310,12 +332,14 @@ impl Runtime {
                     let result = match status {
                         Ok(info) if info.username != account.username => {
                             if authenticate && should_force_relogin {
-                                self.reconnecting(app);
+                                self.reconnecting(app, start_revision);
                                 let prev_user = client.username.clone();
                                 if client.logout_mode == "portal" {
                                     client.username = info.username.clone();
                                 }
-                                let out = client.log_out(false).await;
+                                // Quiet portal logout when switching away from a different username so we never
+                                // send mismatched username+password to self-service SSO.
+                                let out = client.log_out(client.logout_mode == "portal").await;
                                 client.username = prev_user;
                                 match out {
                                     Ok(()) => {
@@ -335,7 +359,7 @@ impl Runtime {
                         }
                         Ok(info) if !authenticate || !should_force_relogin => Ok(info),
                         Ok(_) => {
-                            self.reconnecting(app);
+                            self.reconnecting(app, start_revision);
                             match client.log_out(false).await {
                                 Ok(()) => {
                                     if !client.timing.logout_settle.is_zero() {
@@ -350,7 +374,7 @@ impl Runtime {
                         Err(SrunError::NotOnline(_))
                             if authenticate && !client.password.is_empty() =>
                         {
-                            self.reconnecting(app);
+                            self.reconnecting(app, start_revision);
                             client.ip.clear();
                             client.log_in().await
                         }
@@ -362,15 +386,31 @@ impl Runtime {
         };
 
         let outcome = tokio::select! {
-            _ = self.0.cancel.notified() => None,
+            _ = cancel_rx.wait_for(|v| *v != cancel_gen) => None,
             res = work => Some(res),
         };
+        let restore_if_stuck = |data: &mut Data| {
+            if matches!(data.machine.state(), State::Probing | State::Reconnecting) {
+                data.machine = prev_machine.clone();
+                if data.info.is_some() {
+                    data.machine.reconcile_online();
+                }
+            }
+        };
         let Some((client, result)) = outcome else {
+            {
+                let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
+                restore_if_stuck(&mut data);
+            }
+            self.publish(app);
             return Ok(());
         };
 
         let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
         if data.revision != start_revision {
+            restore_if_stuck(&mut data);
+            drop(data);
+            self.publish(app);
             return Ok(());
         }
 
@@ -500,14 +540,19 @@ impl Runtime {
         response
     }
 
-    fn reconnecting(&self, app: &AppHandle) {
-        self.0
-            .data
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .machine
-            .reconnecting();
-        self.publish(app);
+    fn reconnecting(&self, app: &AppHandle, start_revision: u64) {
+        let should_publish = {
+            let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
+            if data.revision == start_revision {
+                data.machine.reconnecting();
+                true
+            } else {
+                false
+            }
+        };
+        if should_publish {
+            self.publish(app);
+        }
     }
 
     fn portal(account: &Account, password: Option<String>) -> Result<SrunClient, SrunError> {
@@ -531,7 +576,7 @@ impl Runtime {
     }
 
     pub async fn disconnect(&self, app: &AppHandle) -> UiResult {
-        self.0.cancel.notify_waiters();
+        self.bump_cancel();
         let _operation = self.0.operation.lock().await;
         let (account, password) = self.require_auth()?;
         let secret = password.clone().unwrap_or_default();
@@ -550,14 +595,15 @@ impl Runtime {
         let status = portal.get_login_info().await;
         match status {
             Ok(info) => {
-                if info.username != account.username && portal.logout_mode != "portal" {
+                let different_user = info.username != account.username;
+                if different_user && portal.logout_mode != "portal" {
                     return Err("This device is signed in with a different account".into());
                 }
-                if info.username != account.username {
+                if different_user {
                     portal.username = info.username;
                 }
                 portal
-                    .log_out(false)
+                    .log_out(different_user)
                     .await
                     .map_err(|e| redact_err(e, &secret))?;
             }
@@ -701,7 +747,7 @@ impl Runtime {
             };
             (Self::sync_cli(&data.store), trigger)
         };
-        self.0.cancel.notify_waiters();
+        self.bump_cancel();
         self.changed(app);
         spawn_trigger(app, trigger);
         if let Err(error) = sync_result {
@@ -719,6 +765,10 @@ impl Runtime {
 
     pub async fn save_settings(&self, app: &AppHandle, settings: Settings) -> UiResult {
         let previous = self.settings();
+        let keepalive_changed = previous.keep_alive != settings.keep_alive
+            || previous.poll_secs != settings.poll_secs
+            || previous.off_campus != settings.off_campus
+            || previous.retries != settings.retries;
         // Persist & validate first inside fast lock, then apply OS autostart outside lock.
         {
             let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -728,14 +778,18 @@ impl Runtime {
             if !previous.keep_alive && settings.keep_alive {
                 data.machine.resume();
             }
-            data.revision = data.revision.wrapping_add(1);
+            if keepalive_changed {
+                data.revision = data.revision.wrapping_add(1);
+            }
         }
         if let Err(error) = crate::platform::set_autostart(app, &previous, &settings) {
             let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
             let _ = data.store.save_settings(previous);
             return Err(error);
         }
-        self.0.cancel.notify_waiters();
+        if keepalive_changed {
+            self.bump_cancel();
+        }
         self.changed(app);
         if previous.keep_alive != settings.keep_alive && settings.keep_alive {
             let runtime = self.clone();

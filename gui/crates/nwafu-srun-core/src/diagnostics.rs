@@ -69,7 +69,7 @@ async fn http_probe(
         builder = builder.danger_accept_invalid_certs(true);
     }
     if let Some(local) = local { builder = builder.local_address(local); }
-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "fuchsia"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "ios", target_os = "fuchsia"))]
     if !bind.interface.is_empty() { builder = builder.interface(&bind.interface); }
     if let Some(ip) = pinned {
         let Ok(ip) = ip.parse::<IpAddr>() else { return false; };

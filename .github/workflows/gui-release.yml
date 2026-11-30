@@ -114,7 +114,8 @@ jobs:
         run: |
           VERSION_ARGS=()
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then
-            VERSION_ARGS=(--config "{\"version\":\"${BASH_REMATCH[1]}\"}")
+            printf '{"version":"%s"}\n' "${BASH_REMATCH[1]}" > "$RUNNER_TEMP/tauri-version.json"
+            VERSION_ARGS=(--config "$RUNNER_TEMP/tauri-version.json")
           fi
           npm exec -- tauri build --ci --target '${{ matrix.target }}' --bundles '${{ matrix.bundles }}' "${VERSION_ARGS[@]}"
       - name: Collect installers and app archive
@@ -181,7 +182,8 @@ jobs:
         run: |
           VERSION_ARGS=()
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then
-            VERSION_ARGS=(--config "{\"version\":\"${BASH_REMATCH[1]}\"}")
+            printf '{"version":"%s"}\n' "${BASH_REMATCH[1]}" > "$RUNNER_TEMP/tauri-version.json"
+            VERSION_ARGS=(--config "$RUNNER_TEMP/tauri-version.json")
           fi
           npm exec -- tauri android build --ci --apk --target ${{ matrix.targets }} ${{ matrix.split }} "${VERSION_ARGS[@]}"
       - name: Collect signed APK
@@ -226,7 +228,8 @@ jobs:
         run: |
           VERSION_ARGS=()
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then
-            VERSION_ARGS=(--config "{\"version\":\"${BASH_REMATCH[1]}\"}")
+            printf '{"version":"%s"}\n' "${BASH_REMATCH[1]}" > "$RUNNER_TEMP/tauri-version.json"
+            VERSION_ARGS=(--config "$RUNNER_TEMP/tauri-version.json")
           fi
           npm exec -- tauri ios build --ci --target aarch64 --no-sign --archive-only "${VERSION_ARGS[@]}"
       - name: Package unsigned IPA
