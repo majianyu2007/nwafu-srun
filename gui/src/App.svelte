@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { command, runtime, start } from './lib/runtime';
-  import { t } from './lib/i18n';
+  import { locale, stateLabel, stateTone, t } from './lib/i18n';
   import Overview from './components/Overview.svelte';
   import Sessions from './components/Sessions.svelte';
   import Diagnostics from './components/Diagnostics.svelte';
@@ -10,9 +10,19 @@
   type Page = 'overview' | 'sessions' | 'diagnostics' | 'settings';
   let page = $state<Page>('overview');
   const pages: Page[] = ['overview', 'sessions', 'diagnostics', 'settings'];
-  const titles = $derived({ overview: $t('概览', 'Overview'), sessions: $t('设备', 'Devices'), diagnostics: $t('诊断', 'Diagnostics'), settings: $t('设置', 'Settings') });
-  const theme = $derived($runtime.snapshot?.config.settings.theme ?? 'system');
-  const error = $derived($runtime.error ?? $runtime.snapshot?.error);
+  const titles = $derived({
+    overview: $t('概览', 'Overview'),
+    sessions: $t('设备', 'Devices'),
+    diagnostics: $t('诊断', 'Diagnostics'),
+    settings: $t('设置', 'Settings'),
+  });
+
+  const snapshot = $derived($runtime.snapshot);
+  const theme = $derived(snapshot?.config.settings.theme ?? 'system');
+  const feedback = $derived(snapshot?.error_feedback ?? null);
+  const error = $derived($runtime.error ?? snapshot?.error ?? null);
+  const currentState = $derived(snapshot?.state ?? 'stopped');
+  const tone = $derived(stateTone(currentState));
 
   function navigate(next: Page) {
     page = next;
@@ -22,7 +32,7 @@
 
   $effect(() => {
     document.documentElement.dataset.theme = theme;
-    document.documentElement.lang = $runtime.snapshot?.config.settings.locale ?? 'zh-CN';
+    document.documentElement.lang = snapshot?.config.settings.locale ?? 'zh-CN';
   });
 
   onMount(() => {
@@ -35,26 +45,93 @@
     let disposed = false;
     let stop = () => {};
     void start().then(async (cleanup) => {
-      if (disposed) { cleanup(); return; }
+      if (disposed) {
+        cleanup();
+        return;
+      }
       stop = cleanup;
       if ($runtime.snapshot) await command('window_ready');
     });
-    return () => { disposed = true; stop(); window.removeEventListener('hashchange', fromHash); };
+    return () => {
+      disposed = true;
+      stop();
+      window.removeEventListener('hashchange', fromHash);
+    };
   });
 </script>
 
 <div class="app-shell">
   <aside class="sidebar">
-    <div class="wordmark">NWAFU Srun</div>
-    <nav aria-label={$t('主导航', 'Main navigation')}>
-      {#each pages as item}
-        <button class:current={page === item} aria-current={page === item ? 'page' : undefined} onclick={() => navigate(item)}>{titles[item]}</button>
-      {/each}
-    </nav>
+    <div class="sidebar-top">
+      <div class="wordmark">NWAFU Srun</div>
+      <nav aria-label={$t('主导航', 'Main navigation')}>
+        {#each pages as item}
+          <button
+            class:current={page === item}
+            aria-current={page === item ? 'page' : undefined}
+            onclick={() => navigate(item)}
+          >
+            <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              {#if item === 'overview'}
+                <path d="M2.5 6.8a7.8 7.8 0 0 1 11 0" />
+                <path d="M5 9.4a4.4 4.4 0 0 1 6 0" />
+                <circle cx="8" cy="12.2" r="1" fill="currentColor" stroke="none" />
+              {:else if item === 'sessions'}
+                <rect x="2" y="3" width="12" height="8" rx="1.5" />
+                <path d="M5.5 13.5h5M8 11v2.5" />
+              {:else if item === 'diagnostics'}
+                <path d="M2 8.5h2.4l1.6-4 2.8 7 1.7-3H14" />
+              {:else}
+                <path d="M3 4.5h10M3 8h10M3 11.5h10" />
+                <circle cx="6" cy="4.5" r="1.3" fill="var(--sidebar)" />
+                <circle cx="10.5" cy="8" r="1.3" fill="var(--sidebar)" />
+                <circle cx="7" cy="11.5" r="1.3" fill="var(--sidebar)" />
+              {/if}
+            </svg>
+            <span>{titles[item]}</span>
+          </button>
+        {/each}
+      </nav>
+    </div>
+
+    <div class="sidebar-footer" aria-live="polite">
+      <div class="sidebar-state">
+        <span class="dot {tone}" aria-hidden="true"></span>
+        <span>{stateLabel(currentState, $locale)}</span>
+      </div>
+      {#if snapshot?.info?.ip && currentState === 'online'}
+        <div class="sidebar-sub mono">{snapshot.info.ip}</div>
+      {:else if snapshot?.config.settings.keep_alive}
+        <div class="sidebar-sub">{$t('自动保活已开启', 'Keep-alive on')}</div>
+      {/if}
+    </div>
   </aside>
+
   <main id="main-content">
-    <header class="page-header"><h1>{titles[page]}</h1></header>
-    {#if error}<p class="error" role="alert">{error}</p>{/if}
+    {#if page !== 'overview'}
+      <header class="page-header"><h1>{titles[page]}</h1></header>
+    {:else}
+      <h1 class="sr-only">{titles.overview}</h1>
+    {/if}
+
+    {#if error}
+      <div class="callout" class:callout-warning={feedback?.is_proxy_conflict} class:callout-danger={!feedback?.is_proxy_conflict} role="alert">
+        <div class="callout-body">
+          <p class="callout-title">
+            {feedback ? ($locale === 'en' ? feedback.hint_en : feedback.hint_zh) : error}
+          </p>
+          {#if feedback && feedback.message}
+            <p class="callout-detail mono">{feedback.message}</p>
+          {/if}
+        </div>
+        {#if feedback?.is_proxy_conflict && page !== 'diagnostics'}
+          <button class="btn-sm" onclick={() => navigate('diagnostics')}>
+            {$t('查看直连规则', 'Direct rules')}
+          </button>
+        {/if}
+      </div>
+    {/if}
+
     {#if page === 'overview'}
       <Overview onsettings={() => navigate('settings')} ondiagnostics={() => navigate('diagnostics')} />
     {:else if page === 'sessions'}

@@ -32,8 +32,29 @@ export interface GuiConfig {
   active_id: string | null;
   settings: Settings;
 }
-export interface LoginInfo { username: string; balance: number; used_mb: number; ip: string; mac: string }
-export interface LogEntry { time: number; kind: string; message: string }
+
+export interface LoginInfo {
+  username: string;
+  balance: string;
+  used_mb: number;
+  ip: string;
+  mac: string;
+}
+
+export interface LogEntry {
+  time: number;
+  kind: string;
+  message: string;
+}
+
+export interface ErrorFeedback {
+  code: string;
+  message: string;
+  hint_zh: string;
+  hint_en: string;
+  is_proxy_conflict: boolean;
+}
+
 export interface Snapshot {
   config: GuiConfig;
   state: string;
@@ -42,9 +63,31 @@ export interface Snapshot {
   can_import: boolean;
   desktop: boolean;
   error: string | null;
+  error_feedback: ErrorFeedback | null;
 }
-export interface SessionInfo { id: string; ip: string; mac: string; started_at: string; device: string }
-export interface MacAuthEntry { mac: string; remark: string }
-export interface Sessions { sessions: SessionInfo[]; macs: MacAuthEntry[] }
-export interface Diagnostic { name: string; ok: boolean; ms: number }
+
+export interface SessionInfo {
+  id: string;
+  ip: string;
+  mac: string;
+  started_at: string;
+  device: string;
+}
+
+export interface MacAuthEntry {
+  mac: string;
+  remark: string;
+}
+
+export interface Sessions {
+  sessions: SessionInfo[];
+  macs: MacAuthEntry[];
+}
+
+export interface Diagnostic {
+  name: string;
+  ok: boolean;
+  ms: number;
+}
+
 export type ProxyClient = 'clash' | 'surge' | 'sing-box';
