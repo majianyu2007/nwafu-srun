@@ -16,7 +16,7 @@ go test ./...
 
 Deps: `golang.org/x/term`.
 
-GUI (separate toolchain and release): from `gui/`, run `npm ci`, `npm run check`, `npm run tauri dev`; `cargo test -p nwafu-srun-core` covers protocol vectors and keepalive policy. `node scripts/mobile.mjs <android|ios> build` applies the native overlays and packages for the selected platform.
+GUI (separate toolchain and release, artifacts prefixed `nwafu-srun-gui-`): from `gui/`, run `npm ci`, `npm run check`, `npm run tauri dev`; `cargo test -p nwafu-srun-core` covers protocol vectors and keepalive policy. `node scripts/mobile.mjs ios build` packages an unsigned arm64 IPA and `node scripts/mobile.mjs android build --apk --target aarch64 --split-per-abi` applies the native overlays and builds an Android APK.
 
 ## Architecture
 

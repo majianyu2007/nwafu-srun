@@ -7,10 +7,12 @@ on:
   pull_request:
     paths:
       - 'gui/**'
+      - 'testdata/**'
       - '.github/workflows/gui-release.yml'
 
 # GUI packaging is independent of the CLI build. Tag runs append GUI artifacts
-# only after the CLI workflow has created its release; branch/PR runs never publish.
+# (`nwafu-srun-gui-*`) only after the CLI workflow has created its release;
+# branch/PR runs never publish.
 permissions:
   contents: read
 
@@ -28,8 +30,38 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  check:
+    name: Test core and type-check UI
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gui -> target
+          key: gui-check
+      - name: Go protocol vector tests
+        working-directory: .
+        run: go test ./...
+      - name: Rust core tests
+        run: cargo test -p nwafu-srun-core
+      - name: Svelte type-check and build
+        run: |
+          npm ci
+          npm run check
+          npm run build
+
   desktop:
     name: ${{ matrix.platform }} ${{ matrix.arch }}
+    needs: [check]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -37,7 +69,7 @@ jobs:
         include:
           - { platform: macos, arch: universal, runner: macos-15, target: universal-apple-darwin, rust_targets: 'aarch64-apple-darwin,x86_64-apple-darwin', bundles: 'dmg,app' }
           - { platform: windows, arch: x64, runner: windows-latest, target: x86_64-pc-windows-msvc, rust_targets: x86_64-pc-windows-msvc, bundles: 'msi,nsis' }
-          - { platform: windows, arch: arm64, runner: windows-latest, target: aarch64-pc-windows-msvc, rust_targets: aarch64-pc-windows-msvc, bundles: 'msi,nsis' }
+          - { platform: windows, arch: arm64, runner: windows-11-arm, target: aarch64-pc-windows-msvc, rust_targets: aarch64-pc-windows-msvc, bundles: 'msi,nsis' }
           - { platform: linux, arch: x64, runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, rust_targets: x86_64-unknown-linux-gnu, bundles: 'deb,rpm,appimage' }
           - { platform: linux, arch: arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, rust_targets: aarch64-unknown-linux-gnu, bundles: 'deb,rpm,appimage' }
     steps:
@@ -58,12 +90,33 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev librsvg2-dev libayatana-appindicator3-dev patchelf rpm
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libdbus-1-dev pkg-config \
+            build-essential curl wget file libxdo-dev libssl-dev librsvg2-dev \
+            libayatana-appindicator3-dev patchelf rpm
+      - name: Windows ARM64 Clang toolchain for ring
+        if: matrix.platform == 'windows' && matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          }
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            choco install llvm -y --no-progress
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
       - run: npm ci
       - name: Package desktop application
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
-        run: npm exec -- tauri build --ci --target '${{ matrix.target }}' --bundles '${{ matrix.bundles }}'
+          NO_STRIP: 'true'
+        run: |
+          VERSION_ARGS=()
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then
+            VERSION_ARGS=(--config "{\"version\":\"${BASH_REMATCH[1]}\"}")
+          fi
+          npm exec -- tauri build --ci --target '${{ matrix.target }}' --bundles '${{ matrix.bundles }}' "${VERSION_ARGS[@]}"
       - name: Collect installers and app archive
         run: node scripts/collect-artifacts.mjs '${{ matrix.platform }}' '${{ matrix.arch }}' '${{ matrix.target }}'
       - uses: actions/upload-artifact@v4
@@ -75,6 +128,7 @@ jobs:
 
   android:
     name: Android ${{ matrix.abi }}
+    needs: [check]
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -94,8 +148,11 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
       - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/master' && github.ref_type != 'tag' }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
@@ -105,12 +162,13 @@ jobs:
           key: gui-android-${{ matrix.abi }}
       - name: Install Android build toolchain
         run: |
+          yes | sdkmanager --licenses >/dev/null || true
           sdkmanager 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0' 'ndk;27.2.12479018' </dev/null
           echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
       - run: npm ci
       - name: Generate and customize Android project
         run: |
-          npm exec -- tauri android init --ci
+          npm exec -- tauri android init --ci --skip-targets-install
           node scripts/prepare-mobile.mjs android
       - name: Configure APK signing
         env:
@@ -120,7 +178,12 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: node scripts/android-signing.mjs
       - name: Package APK
-        run: npm exec -- tauri android build --ci --apk --target ${{ matrix.targets }} ${{ matrix.split }}
+        run: |
+          VERSION_ARGS=()
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then
+            VERSION_ARGS=(--config "{\"version\":\"${BASH_REMATCH[1]}\"}")
+          fi
+          npm exec -- tauri android build --ci --apk --target ${{ matrix.targets }} ${{ matrix.split }} "${VERSION_ARGS[@]}"
       - name: Collect signed APK
         run: node scripts/collect-artifacts.mjs android '${{ matrix.abi }}'
       - name: Remove signing identity
@@ -136,6 +199,7 @@ jobs:
 
   ios:
     name: iOS arm64 unsigned IPA
+    needs: [check]
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -156,14 +220,18 @@ jobs:
       - run: npm ci
       - name: Generate and customize iOS project
         run: |
-          npm exec -- tauri ios init --ci
+          npm exec -- tauri ios init --ci --skip-targets-install
           node scripts/prepare-mobile.mjs ios
       - name: Build unsigned device archive
-        run: npm exec -- tauri ios build --ci --target aarch64 --no-sign --archive-only
+        run: |
+          VERSION_ARGS=()
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then
+            VERSION_ARGS=(--config "{\"version\":\"${BASH_REMATCH[1]}\"}")
+          fi
+          npm exec -- tauri ios build --ci --target aarch64 --no-sign --archive-only "${VERSION_ARGS[@]}"
       - name: Package unsigned IPA
         run: |
           node scripts/package-ios.mjs
-          (cd artifacts && shasum -a 256 *.ipa > nwafu-srun-ios-arm64-unsigned.sha256)
           echo 'Unsigned iOS IPA requires signing with your own Apple identity before installation. iOS authenticates on open/resume; it does not run a permanent background service.' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
@@ -179,6 +247,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     defaults:
       run:
         working-directory: .
@@ -194,18 +263,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           ready=false
           for attempt in $(seq 1 30); do
-            if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            # Ensure CLI release exists, is published (not draft), and already has CLI assets.
+            if gh release view "$RELEASE_TAG" --json isDraft,assets \
+              --jq '(.isDraft == false) and ((.assets | length) > 0)' 2>/dev/null | grep -qx 'true'; then
               ready=true
               break
             fi
             sleep 20
           done
           if [ "$ready" != true ]; then
-            echo "CLI release $RELEASE_TAG does not exist; refusing to race release creation." >&2
+            echo "CLI release $RELEASE_TAG is not ready; refusing to race release creation." >&2
             exit 1
           fi
           gh release upload "$RELEASE_TAG" gui-artifacts/* --clobber
