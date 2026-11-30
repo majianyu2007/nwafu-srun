@@ -121,6 +121,19 @@ if (!srunKeystore.isNullOrBlank()) {
 // srun-signing:end
 `;
   }
+  const packagingMarker = '// srun-packaging:start';
+  if (!gradle.includes(packagingMarker)) {
+    gradle += `\n${packagingMarker}
+android {
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+}
+// srun-packaging:end
+`;
+  }
   await writeFile(gradlePath, gradle);
 
   const native = join(tauri, 'mobile/android');

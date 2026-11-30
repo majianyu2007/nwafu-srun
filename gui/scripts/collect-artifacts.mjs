@@ -23,8 +23,15 @@ async function walk(directory) {
   const files = [];
   for (const entry of await readdir(directory, { withFileTypes: true })) {
     const path = join(directory, entry.name);
-    if (entry.isDirectory() && !entry.name.endsWith('.app')) files.push(...(await walk(path)));
-    else files.push(path);
+    if (entry.isDirectory()) {
+      if (entry.name.endsWith('.app')) {
+        files.push(path);
+      } else if (!entry.name.endsWith('.AppDir') && entry.name !== 'squashfs-root') {
+        files.push(...(await walk(path)));
+      }
+    } else {
+      files.push(path);
+    }
   }
   return files;
 }
@@ -84,12 +91,17 @@ if (platform === 'android') {
   for (const extension of extensions) {
     const matches = files.filter((file) => {
       if (extname(file) !== extension) return false;
+      const name = basename(file);
       // Ignore temporary read-write disk images left behind by interrupted macOS bundle_dmg.sh runs.
-      if (extension === '.dmg' && basename(file).startsWith('rw.')) return false;
+      if (extension === '.dmg' && name.startsWith('rw.')) return false;
+      // Ignore Tauri's downloaded linuxdeploy/appimagetool helper AppImages cached under bundle/appimage.
+      if (extension === '.AppImage' && /^(linuxdeploy|appimagetool)/i.test(name)) return false;
       return true;
     });
     if (matches.length !== 1) {
-      throw new Error(`Expected one ${extension} artifact, got ${matches.length}`);
+      throw new Error(
+        `Expected one ${extension} artifact, got ${matches.length}: ${matches.join(', ')}`
+      );
     }
     const suffix =
       extension === '.app'
