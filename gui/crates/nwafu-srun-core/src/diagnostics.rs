@@ -438,17 +438,23 @@ mod tests {
 
     #[tokio::test]
     async fn run_with_options_probes_custom_loopback_endpoints_and_custom_dns_labels() {
-        use std::io::Write;
-        use std::net::TcpListener;
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener};
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
             for _ in 0..2 {
                 if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    // Drain request headers before replying so Linux does not send TCP RST on close.
+                    let mut req = [0u8; 2048];
+                    let _ = stream.read(&mut req);
                     let _ = stream.write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
                     );
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(Shutdown::Write);
                 }
             }
         });
@@ -457,7 +463,7 @@ mod tests {
             portal_url: format!("http://{addr}"),
             selfservice_url: format!("http://{addr}"),
             campus_dns: vec!["127.0.0.1".into()],
-            timeout: Duration::from_millis(500),
+            timeout: Duration::from_secs(2),
             bypass_system_proxy: true,
         };
         let results = run_with_options(&BindOptions::default(), &opts).await;
@@ -465,8 +471,8 @@ mod tests {
 
         let portal = results.iter().find(|r| r.name == "portal_https").unwrap();
         let service = results.iter().find(|r| r.name == "service_https").unwrap();
-        assert!(portal.ok);
-        assert!(service.ok);
+        assert!(portal.ok, "portal probe failed: {portal:?}");
+        assert!(service.ok, "service probe failed: {service:?}");
         // Custom URLs skip hardcoded NWAFU fallback IPs and label custom DNS explicitly.
         assert!(!results.iter().any(|r| r.name == "portal_direct"));
         assert!(!results.iter().any(|r| r.name == "service_direct"));
