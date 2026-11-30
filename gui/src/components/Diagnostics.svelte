@@ -65,89 +65,95 @@
   }
 </script>
 
-<section class="diagnostic-section" aria-busy={running}>
-  <div class="section-heading">
+<section class="section-block" aria-busy={running}>
+  <div class="section-label-row">
     <h2>{$t('网络链路自检', 'Network checks')}</h2>
     <button class="primary btn-sm" disabled={!ready || running} onclick={run}>
       {running ? $t('检测中…', 'Checking…') : $t('开始检测', 'Run checks')}
     </button>
   </div>
-  {#if results}
-    <ul class="check-results">
-      {#each results as result}
-        <li>
-          <span>{diagnosticLabel(result.name, $locale)}</span>
-          <span class:passed={result.ok} class:failure={!result.ok}>
-            {result.ok ? $t('正常', 'Passed') : $t('失败', 'Failed')}
-          </span>
-          <span class="numeric">{result.ms} ms</span>
-        </li>
-      {/each}
-    </ul>
-  {:else}
-    <p class="empty">{$t('点击「开始检测」测试门户域名、回退 IP、校园 DNS 与代理劫持状态', 'Run checks to test portal hosts, fallback IPs, campus DNS, and Fake-IP interference')}</p>
-  {/if}
+  <div class="group">
+    {#if results}
+      <ul>
+        {#each results as result}
+          <li class="check-row">
+            <span>{diagnosticLabel(result.name, $locale)}</span>
+            <span class:passed={result.ok} class:failure={!result.ok}>
+              {result.ok ? $t('正常', 'Passed') : $t('失败', 'Failed')}
+            </span>
+            <span class="numeric">{result.ms} ms</span>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="empty-row">{$t('点击「开始检测」测试门户域名、回退 IP、校园 DNS 与代理劫持状态', 'Run checks to test portal hosts, fallback IPs, campus DNS, and Fake-IP interference')}</p>
+    {/if}
+  </div>
 </section>
 
-<section class="diagnostic-section">
-  <div class="section-heading">
+<section class="section-block">
+  <div class="section-label-row">
     <h2>{$t('代理直连规则', 'Proxy direct rules')}</h2>
     <button class="btn-sm" disabled={!rules} onclick={() => rules && copy(rules, 'rules')}>
       {copied === 'rules' ? $t('已复制', 'Copied') : $t('复制规则', 'Copy rules')}
     </button>
   </div>
-  <div class="segmented" role="tablist" aria-label={$t('代理客户端', 'Proxy client')}>
-    {#each proxyClients as item}
-      <button
-        type="button"
-        role="tab"
-        aria-selected={client === item.id}
-        class:active={client === item.id}
-        disabled={!ready || rulesBusy}
-        onclick={() => { client = item.id; }}
-      >
-        {item.label}
-      </button>
-    {/each}
+  <div class="group">
+    <div class="row">
+      <div class="segmented" role="tablist" aria-label={$t('代理客户端', 'Proxy client')}>
+        {#each proxyClients as item}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={client === item.id}
+            class:active={client === item.id}
+            disabled={!ready || rulesBusy}
+            onclick={() => { client = item.id; }}
+          >
+            {item.label}
+          </button>
+        {/each}
+      </div>
+    </div>
+    {#if rules}
+      <div class="rules-wrap">
+        <pre class="rules mono selectable"><code>{rules}</code></pre>
+      </div>
+    {/if}
   </div>
-  {#if rules}<pre class="rules"><code>{rules}</code></pre>{/if}
 </section>
 
-<section class="diagnostic-section">
-  <div class="section-heading">
+<section class="section-block">
+  <div class="section-label-row">
     <h2>{$t('运行日志', 'Event log')}</h2>
     <button class="btn-sm" disabled={!ready} onclick={report}>
       {copied === 'report' ? $t('已复制', 'Copied') : $t('复制脱敏报告', 'Copy report')}
     </button>
   </div>
-  <div class="log-filters">
-    <label class="field">
-      <span>{$t('分类', 'Category')}</span>
-      <select bind:value={kind}>
-        <option value="all">{$t('全部', 'All')}</option>
+  <div class="group">
+    <div class="log-toolbar">
+      <select aria-label={$t('日志分类', 'Log category')} bind:value={kind}>
+        <option value="all">{$t('全部分类', 'All categories')}</option>
         {#each kinds as value}<option value={value}>{logKindLabel(value, $locale)}</option>{/each}
       </select>
-    </label>
-    <label class="field">
-      <span>{$t('筛选', 'Filter')}</span>
-      <input type="search" bind:value={query} placeholder={$t('关键词搜索…', 'Filter events…')} />
-    </label>
+      <input type="search" aria-label={$t('筛选日志', 'Filter logs')} bind:value={query} placeholder={$t('关键词搜索…', 'Filter events…')} />
+    </div>
+    {#if !logs.length}
+      <p class="empty-row">{$t('暂无匹配的事件记录', 'No matching events')}</p>
+    {:else}
+      <ol>
+        {#each logs as entry}
+          <li class="log-row">
+            <div class="event-meta">
+              <time datetime={new Date(entry.time < 1e12 ? entry.time * 1000 : entry.time).toISOString()}>
+                {logTime(entry.time, $locale)}
+              </time>
+              <span class="pill">{logKindLabel(entry.kind, $locale)}</span>
+            </div>
+            <p class="selectable">{entry.message}</p>
+          </li>
+        {/each}
+      </ol>
+    {/if}
   </div>
-  {#if !logs.length}
-    <p class="empty">{$t('暂无匹配的事件记录', 'No matching events')}</p>
-  {:else}
-    <ol class="event-log">
-      {#each logs as entry}
-        <li>
-          <div class="event-meta">
-            <time datetime={new Date(entry.time < 1e12 ? entry.time * 1000 : entry.time).toISOString()}>
-              {logTime(entry.time, $locale)}
-            </time>
-            <span class="pill">{logKindLabel(entry.kind, $locale)}</span>
-          </div>
-          <p>{entry.message}</p>
-        </li>
-      {/each}
-    </ol>
-  {/if}
 </section>

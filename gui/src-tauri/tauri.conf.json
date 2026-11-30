@@ -15,11 +15,13 @@
       "label": "main",
       "title": "NWAFU Srun",
       "create": false,
-      "width": 760,
-      "height": 520,
-      "minWidth": 480,
-      "minHeight": 420,
-      "center": true
+      "width": 780,
+      "height": 540,
+      "minWidth": 620,
+      "minHeight": 460,
+      "center": true,
+      "titleBarStyle": "Overlay",
+      "hiddenTitle": true
     }],
     "security": {
       "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"

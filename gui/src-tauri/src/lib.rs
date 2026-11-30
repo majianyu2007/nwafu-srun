@@ -165,11 +165,25 @@ async fn copy_text(app: AppHandle, text: String) -> UiResult {
     app.clipboard().write_text(text).map_err(display_error)
 }
 
+#[cfg(target_os = "macos")]
+fn set_macos_dock_visible(app: &AppHandle, visible: bool) {
+    let policy = if visible {
+        tauri::ActivationPolicy::Regular
+    } else {
+        tauri::ActivationPolicy::Accessory
+    };
+    let _ = app.set_activation_policy(policy);
+}
+
 fn show_main(app: &AppHandle) -> UiResult {
+    #[cfg(target_os = "macos")]
+    set_macos_dock_visible(app, true);
     if let Some(window) = app.get_webview_window("main") {
         #[cfg(desktop)]
         let _ = window.unminimize();
         window.show().map_err(display_error)?;
+        #[cfg(target_os = "macos")]
+        let _ = app.show();
         return window.set_focus().map_err(display_error);
     }
     let config = app
@@ -178,9 +192,12 @@ fn show_main(app: &AppHandle) -> UiResult {
         .windows
         .first()
         .expect("configured main window");
-    WebviewWindowBuilder::from_config(app, config)
+    let window = WebviewWindowBuilder::from_config(app, config)
         .and_then(WebviewWindowBuilder::build)
         .map_err(display_error)?;
+    #[cfg(target_os = "macos")]
+    let _ = app.show();
+    let _ = window.set_focus();
     Ok(())
 }
 
@@ -333,20 +350,41 @@ pub fn run() {
             if !hidden {
                 show_main(app.handle()).map_err(std::io::Error::other)?;
             } else {
+                #[cfg(target_os = "macos")]
+                set_macos_dock_visible(app.handle(), false);
                 spawn_trigger(app.handle(), Trigger::Open);
             }
             Ok(())
         })
         .on_window_event(|_window, _event| {
             #[cfg(desktop)]
-            if let tauri::WindowEvent::CloseRequested { .. } = _event {
-                let runtime = _window.state::<Runtime>();
-                if !runtime.settings().close_to_tray {
-                    request_quit(_window.app_handle());
+            match _event {
+                tauri::WindowEvent::CloseRequested { .. } => {
+                    let runtime = _window.state::<Runtime>();
+                    if !runtime.settings().close_to_tray {
+                        request_quit(_window.app_handle());
+                    }
+                    // When close_to_tray is enabled, allowing CloseRequested to proceed naturally
+                    // destroys the WebView cleanly without re-entrant teardown while RunEvent::ExitRequested
+                    // keeps the resident Rust daemon & tray running.
                 }
-                // When close_to_tray is enabled, allowing CloseRequested to proceed naturally
-                // destroys the WebView cleanly without re-entrant teardown while RunEvent::ExitRequested
-                // keeps the resident Rust daemon & tray running.
+                #[cfg(target_os = "macos")]
+                tauri::WindowEvent::Destroyed => {
+                    let app = _window.app_handle().clone();
+                    let dispatcher = app.clone();
+                    let _ = dispatcher.run_on_main_thread(move || {
+                        let close_to_tray = app
+                            .try_state::<Runtime>()
+                            .is_some_and(|r| r.settings().close_to_tray);
+                        if close_to_tray
+                            && !QUITTING.load(Ordering::SeqCst)
+                            && app.webview_windows().is_empty()
+                        {
+                            set_macos_dock_visible(&app, false);
+                        }
+                    });
+                }
+                _ => {}
             }
         })
         .build(tauri::generate_context!())
@@ -362,6 +400,8 @@ pub fn run() {
                     && _app.webview_windows().is_empty()
                 {
                     api.prevent_exit();
+                    #[cfg(target_os = "macos")]
+                    set_macos_dock_visible(_app, false);
                 }
             }
             #[cfg(target_os = "macos")]

@@ -15,15 +15,24 @@ const TRAY: &str = "srun";
 
 pub fn init(app: &AppHandle) -> tauri::Result<()> {
     let runtime = app.state::<Runtime>();
-    let (menu, tooltip, state) = menu(app, &runtime)?;
-    TrayIconBuilder::with_id(TRAY)
+    let (menu, tooltip, tray_title, state) = menu(app, &runtime)?;
+    let builder = TrayIconBuilder::with_id(TRAY)
         .icon(icon(state))
         .tooltip(tooltip)
-        .menu(&menu)
+        .menu(&menu);
+    #[cfg(target_os = "macos")]
+    let builder = if let Some(ref title) = tray_title {
+        builder.title(title)
+    } else {
+        builder
+    };
+    #[cfg(not(target_os = "macos"))]
+    let _ = tray_title;
+    builder
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
             match id {
-                "open" => {
+                "open" | "open_balance" => {
                     if let Err(error) = crate::show_main(app) {
                         if let Some(runtime) = app.try_state::<Runtime>() {
                             runtime.log_system_error(app, &error);
@@ -95,16 +104,33 @@ pub fn refresh(app: &AppHandle) {
         let (Some(tray), Some(runtime)) = (app.tray_by_id(TRAY), app.try_state::<Runtime>()) else {
             return;
         };
-        if let Ok((menu, tooltip, state)) = menu(&app, &runtime) {
+        if let Ok((menu, tooltip, tray_title, state)) = menu(&app, &runtime) {
             let _ = tray.set_menu(Some(menu));
             let _ = tray.set_tooltip(Some(tooltip));
             let _ = tray.set_icon(Some(icon(state)));
+            #[cfg(target_os = "macos")]
+            let _ = tray.set_title(tray_title.as_deref());
+            #[cfg(not(target_os = "macos"))]
+            let _ = tray_title;
         }
     });
 }
 
-fn menu(app: &AppHandle, runtime: &Runtime) -> tauri::Result<(Menu<tauri::Wry>, String, State)> {
-    let (state, info, config) = runtime.tray_status();
+fn format_cny(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.parse::<f64>() {
+        Ok(val) if val.is_finite() => format!("¥{val:.2}"),
+        _ => format!("¥{trimmed}"),
+    }
+}
+
+fn menu(
+    app: &AppHandle,
+    runtime: &Runtime,
+) -> tauri::Result<(Menu<tauri::Wry>, String, Option<String>, State)> {
+    let status = runtime.tray_status();
+    let state = status.state;
+    let config = status.config;
     let zh = config.settings.locale == "zh-CN";
     let label = |cn, en| if zh { cn } else { en };
     let menu = Menu::new(app)?;
@@ -112,15 +138,80 @@ fn menu(app: &AppHandle, runtime: &Runtime) -> tauri::Result<(Menu<tauri::Wry>, 
     let online = state == State::Online;
     let busy = matches!(state, State::Probing | State::Reconnecting);
     let active = config.active_id.as_deref();
+    let threshold = config.settings.low_balance;
+    let low_balance_cutoff = status.error_code.as_deref() == Some("LOW_BALANCE_DISCONNECTED");
 
-    menu.append(&MenuItem::with_id(app, "status", title, false, None::<&str>)?)?;
-    if let Some(info) = info.filter(|_| online) {
-        let summary = if info.balance.is_empty() {
-            info.ip
+    let live_info = status.info.filter(|_| online);
+    let status_header = match live_info.as_ref().filter(|i| !i.ip.is_empty()) {
+        Some(info) => format!("{title} · {}", info.ip),
+        None => title.to_string(),
+    };
+    menu.append(&MenuItem::with_id(
+        app,
+        "status",
+        &status_header,
+        false,
+        None::<&str>,
+    )?)?;
+
+    let live_balance = live_info
+        .as_ref()
+        .map(|i| i.balance.as_str())
+        .filter(|s| !s.is_empty());
+    let mut tray_title: Option<String> = None;
+    let mut tooltip = format!("NWAFU Srun · {status_header}");
+
+    if let Some(raw_bal) = live_balance {
+        let cny = format_cny(raw_bal);
+        let parsed = raw_bal.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+        let is_low = threshold.is_some_and(|th| parsed.is_some_and(|v| v < th));
+        let balance_line = if is_low {
+            let th = threshold.unwrap_or_default();
+            if zh {
+                format!("余额：{cny}（低于阈值 ¥{th:.2}）")
+            } else {
+                format!("Balance: {cny} (below ¥{th:.2})")
+            }
+        } else if zh {
+            format!("余额：{cny}")
         } else {
-            format!("{} · ¥{}", info.ip, info.balance)
+            format!("Balance: {cny}")
         };
-        menu.append(&MenuItem::with_id(app, "summary", summary, false, None::<&str>)?)?;
+        // Enabled item renders with full contrast on macOS Liquid Glass and opens Overview on click.
+        menu.append(&MenuItem::with_id(
+            app,
+            "open_balance",
+            &balance_line,
+            true,
+            None::<&str>,
+        )?)?;
+        tray_title = Some(if is_low {
+            if zh {
+                format!("{cny} 低")
+            } else {
+                format!("{cny} Low")
+            }
+        } else {
+            cny.clone()
+        });
+        tooltip = format!("NWAFU Srun · {status_header} · {balance_line}");
+    } else if low_balance_cutoff {
+        if let Some(raw_bal) = status.last_balance.as_deref().filter(|s| !s.is_empty()) {
+            let cny = format_cny(raw_bal);
+            let balance_line = if zh {
+                format!("余额：{cny}（低于阈值已断开）")
+            } else {
+                format!("Balance: {cny} (low balance cutoff)")
+            };
+            menu.append(&MenuItem::with_id(
+                app,
+                "open_balance",
+                &balance_line,
+                true,
+                None::<&str>,
+            )?)?;
+            tooltip = format!("NWAFU Srun · {balance_line}");
+        }
     }
     menu.append(&PredefinedMenuItem::separator(app)?)?;
 
@@ -180,7 +271,7 @@ fn menu(app: &AppHandle, runtime: &Runtime) -> tauri::Result<(Menu<tauri::Wry>, 
         true,
         None::<&str>,
     )?)?;
-    Ok((menu, format!("NWAFU Srun: {title}"), state))
+    Ok((menu, tooltip, tray_title, state))
 }
 
 fn icon(state: State) -> Image<'static> {

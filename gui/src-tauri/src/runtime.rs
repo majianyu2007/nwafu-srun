@@ -28,11 +28,21 @@ pub struct Snapshot {
     config: GuiConfig,
     state: &'static str,
     info: Option<LoginInfo>,
+    last_balance: Option<String>,
     logs: Vec<LogEntry>,
     can_import: bool,
     desktop: bool,
     error: Option<String>,
     error_feedback: Option<ErrorFeedback>,
+}
+
+#[cfg(desktop)]
+pub struct TrayStatus {
+    pub state: State,
+    pub info: Option<LoginInfo>,
+    pub last_balance: Option<String>,
+    pub error_code: Option<String>,
+    pub config: GuiConfig,
 }
 
 #[derive(Serialize)]
@@ -41,11 +51,28 @@ pub struct Sessions {
     macs: Vec<MacAuthEntry>,
 }
 
+enum CheckOutcome {
+    Online(LoginInfo),
+    LowBalanceDisconnected {
+        info: LoginInfo,
+        balance: f64,
+        threshold: f64,
+    },
+    LowBalanceLogoutFailed {
+        info: LoginInfo,
+        balance: f64,
+        threshold: f64,
+        error: SrunError,
+    },
+    Err(SrunError),
+}
+
 struct Data {
     store: Store,
     machine: Keepalive,
     client: Option<SrunClient>,
     info: Option<LoginInfo>,
+    last_balance: Option<String>,
     logs: LogBuffer,
     error: Option<String>,
     error_feedback: Option<ErrorFeedback>,
@@ -57,6 +84,7 @@ impl Data {
     fn reset_account(&mut self) {
         self.machine = Keepalive::default();
         self.info = None;
+        self.last_balance = None;
         self.error = None;
         self.error_feedback = None;
         self.client = None;
@@ -95,6 +123,7 @@ impl Runtime {
                 machine: Keepalive::default(),
                 client: None,
                 info: None,
+                last_balance: None,
                 logs: LogBuffer::new(200),
                 error: None,
                 error_feedback: None,
@@ -122,13 +151,15 @@ impl Runtime {
     }
 
     #[cfg(desktop)]
-    pub fn tray_status(&self) -> (State, Option<LoginInfo>, GuiConfig) {
+    pub fn tray_status(&self) -> TrayStatus {
         let data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            data.machine.state(),
-            data.info.clone(),
-            data.store.config().clone(),
-        )
+        TrayStatus {
+            state: data.machine.state(),
+            info: data.info.clone(),
+            last_balance: data.last_balance.clone(),
+            error_code: data.error_feedback.as_ref().map(|fb| fb.code.clone()),
+            config: data.store.config().clone(),
+        }
     }
 
     #[cfg(target_os = "android")]
@@ -179,6 +210,7 @@ impl Runtime {
             config: data.store.config().clone(),
             state: data.machine.state().key(),
             info: data.info.clone(),
+            last_balance: data.last_balance.clone(),
             logs: data.logs.snapshot(),
             can_import: data.store.can_import(),
             desktop: cfg!(desktop),
@@ -251,6 +283,7 @@ impl Runtime {
             password_secret,
             client,
             authenticate,
+            low_balance_cutoff,
             status_only,
             paused,
             start_revision,
@@ -263,6 +296,10 @@ impl Runtime {
                 return Ok(());
             }
             let settings = &data.store.config().settings;
+            let low_balance_cutoff = settings
+                .disconnect_on_low_balance
+                .then_some(settings.low_balance)
+                .flatten();
             let authenticate = match trigger {
                 Trigger::Manual => manual_auth,
                 Trigger::Open => settings.authenticate_on_open || settings.keep_alive,
@@ -315,6 +352,7 @@ impl Runtime {
                 password_secret,
                 client,
                 authenticate,
+                low_balance_cutoff,
                 status_only,
                 paused,
                 data.revision,
@@ -327,7 +365,7 @@ impl Runtime {
 
         let work = async {
             match client {
-                Err(error) => (None, Err(error)),
+                Err(error) => (None, CheckOutcome::Err(error)),
                 Ok(mut client) => {
                     let status = client.get_login_info().await;
                     let should_force_relogin = force || (account.force && manual_auth);
@@ -382,7 +420,33 @@ impl Runtime {
                         }
                         other => other,
                     };
-                    (Some(client), result)
+                    let outcome = match result {
+                        Ok(info) => {
+                            if let Some(threshold) = low_balance_cutoff {
+                                if let Some(balance) = info.balance_f64().filter(|b| *b < threshold) {
+                                    match client.log_out(false).await {
+                                        Ok(()) => CheckOutcome::LowBalanceDisconnected {
+                                            info,
+                                            balance,
+                                            threshold,
+                                        },
+                                        Err(error) => CheckOutcome::LowBalanceLogoutFailed {
+                                            info,
+                                            balance,
+                                            threshold,
+                                            error,
+                                        },
+                                    }
+                                } else {
+                                    CheckOutcome::Online(info)
+                                }
+                            } else {
+                                CheckOutcome::Online(info)
+                            }
+                        }
+                        Err(error) => CheckOutcome::Err(error),
+                    };
+                    (Some(client), outcome)
                 }
             }
         };
@@ -416,13 +480,62 @@ impl Runtime {
             return Ok(());
         }
 
+        if let CheckOutcome::LowBalanceDisconnected {
+            info,
+            balance,
+            threshold,
+        } = result
+        {
+            data.client = client;
+            data.info = None;
+            data.last_balance = (!info.balance.is_empty())
+                .then_some(info.balance)
+                .or_else(|| Some(format!("{balance:.2}")));
+            data.machine.logged_out(true);
+            data.revision = data.revision.wrapping_add(1);
+            let settings = &data.store.config().settings;
+            let notify = settings.notification != "off";
+            let zh = settings.locale == "zh-CN";
+            let fb = ErrorFeedback {
+                code: "LOW_BALANCE_DISCONNECTED".into(),
+                message: format!("¥{balance:.2} < ¥{threshold:.2}"),
+                hint_zh: format!(
+                    "账户余额 ¥{balance:.2} 低于设定的断网阈值 ¥{threshold:.2}，已自动断开校园网并暂停保活。"
+                ),
+                hint_en: format!(
+                    "Balance ¥{balance:.2} fell below threshold ¥{threshold:.2}; disconnected and paused keep-alive."
+                ),
+                is_proxy_conflict: false,
+            };
+            let notice = if zh {
+                fb.hint_zh.clone()
+            } else {
+                fb.hint_en.clone()
+            };
+            data.error = Some(notice.clone());
+            data.error_feedback = Some(fb);
+            data.logs.push(
+                "warning",
+                &format!("low balance ¥{balance:.2} < ¥{threshold:.2}; auto-disconnected"),
+            );
+            drop(data);
+            self.changed(app);
+            if notify {
+                crate::platform::notify(app, &notice);
+            }
+            return Ok(());
+        }
+
         let kind = match &result {
-            Ok(_) => ResultKind::Online,
-            Err(SrunError::NotOnline(_)) => ResultKind::Offline,
-            Err(error) if error.is_proxy_conflict() => ResultKind::ProxyConflict,
-            Err(SrunError::PortalUnreachable(_)) => ResultKind::Unreachable,
-            Err(SrunError::AuthFailed(_)) => ResultKind::BadCredentials,
-            Err(_) => ResultKind::Failed,
+            CheckOutcome::Online(_) | CheckOutcome::LowBalanceLogoutFailed { .. } => {
+                ResultKind::Online
+            }
+            CheckOutcome::Err(SrunError::NotOnline(_)) => ResultKind::Offline,
+            CheckOutcome::Err(error) if error.is_proxy_conflict() => ResultKind::ProxyConflict,
+            CheckOutcome::Err(SrunError::PortalUnreachable(_)) => ResultKind::Unreachable,
+            CheckOutcome::Err(SrunError::AuthFailed(_)) => ResultKind::BadCredentials,
+            CheckOutcome::Err(_) => ResultKind::Failed,
+            CheckOutcome::LowBalanceDisconnected { .. } => unreachable!(),
         };
         if !matches!(kind, ResultKind::Unreachable | ResultKind::ProxyConflict) {
             data.client = client;
@@ -461,23 +574,62 @@ impl Runtime {
         let all = settings.notification == "all";
         let notify = settings.notification != "off";
         let zh = settings.locale == "zh-CN";
-        let balance = settings.low_balance.and_then(|threshold| {
-            result
-                .as_ref()
-                .ok()
-                .and_then(|info| info.balance_f64())
-                .filter(|balance| *balance < threshold)
+        let balance = settings.low_balance.and_then(|threshold| match &result {
+            CheckOutcome::Online(info) => info.balance_f64().filter(|balance| *balance < threshold),
+            _ => None,
         });
+        let mut immediate_notice: Option<String> = None;
         let (error, feedback, response) = match result {
-            Ok(info) => {
+            CheckOutcome::Online(info) => {
+                if !info.balance.is_empty() {
+                    data.last_balance = Some(info.balance.clone());
+                }
                 data.info = Some(info);
                 (None, None, Ok(()))
             }
-            Err(SrunError::NotOnline(_)) if !manual_auth => {
+            CheckOutcome::LowBalanceLogoutFailed {
+                info,
+                balance,
+                threshold,
+                error,
+            } => {
+                if !info.balance.is_empty() {
+                    data.last_balance = Some(info.balance.clone());
+                }
+                data.info = Some(info);
+                let err_msg = logs::redact_with_secrets(&error.to_string(), &[&password_secret]);
+                let fb = ErrorFeedback {
+                    code: "LOW_BALANCE_LOGOUT_FAILED".into(),
+                    message: err_msg.clone(),
+                    hint_zh: format!(
+                        "账户余额 ¥{balance:.2} 低于断网阈值 ¥{threshold:.2}，但自动断开失败，请手动断开连接。"
+                    ),
+                    hint_en: format!(
+                        "Balance ¥{balance:.2} is below threshold ¥{threshold:.2}, but auto-disconnect failed. Please disconnect manually."
+                    ),
+                    is_proxy_conflict: error.is_proxy_conflict(),
+                };
+                let notice = if zh {
+                    fb.hint_zh.clone()
+                } else {
+                    fb.hint_en.clone()
+                };
+                data.logs.push(
+                    "error",
+                    &format!(
+                        "low balance auto-disconnect failed (¥{balance:.2} < ¥{threshold:.2}): {err_msg}"
+                    ),
+                );
+                if notify {
+                    immediate_notice = Some(notice.clone());
+                }
+                (Some(notice), Some(fb), Ok(()))
+            }
+            CheckOutcome::Err(SrunError::NotOnline(_)) if !manual_auth => {
                 data.info = None;
                 (None, None, Ok(()))
             }
-            Err(err) => {
+            CheckOutcome::Err(err) => {
                 data.info = None;
                 let mut fb = err.to_feedback();
                 let message = logs::redact_with_secrets(&fb.message, &[&password_secret]);
@@ -492,6 +644,7 @@ impl Runtime {
                     Err(message),
                 )
             }
+            CheckOutcome::LowBalanceDisconnected { .. } => unreachable!(),
         };
         data.error = error;
         data.error_feedback = feedback;
@@ -523,6 +676,9 @@ impl Runtime {
         }
         drop(data);
         self.changed(app);
+        if let Some(notice) = immediate_notice {
+            crate::platform::notify(app, &notice);
+        }
         if notify
             && (settlement.changed || settlement.reconnected)
             && (all || matches!(state, State::AuthFailed | State::ProxyConflict))
@@ -530,14 +686,15 @@ impl Runtime {
             crate::platform::notify(app, state_message(state, zh));
         }
         if low_balance {
-            crate::platform::notify(
-                app,
-                if zh {
-                    "校园网余额不足"
-                } else {
-                    "Campus network balance is low"
-                },
-            );
+            let bal_str = balance
+                .map(|b| format!("¥{b:.2}"))
+                .unwrap_or_default();
+            let notice = if zh {
+                format!("校园网余额偏低（当前 {bal_str}）")
+            } else {
+                format!("Campus network balance is low ({bal_str})")
+            };
+            crate::platform::notify(app, &notice);
         }
         response
     }
@@ -771,8 +928,18 @@ impl Runtime {
             || previous.poll_secs != settings.poll_secs
             || previous.off_campus != settings.off_campus
             || previous.retries != settings.retries;
+        let balance_cutoff_armed = settings.disconnect_on_low_balance
+            && settings.low_balance.is_some()
+            && (!previous.disconnect_on_low_balance || previous.low_balance != settings.low_balance);
+        let balance_cutoff_relaxed = (!settings.disconnect_on_low_balance
+            && previous.disconnect_on_low_balance)
+            || (settings.low_balance.is_none() && previous.low_balance.is_some())
+            || matches!(
+                (previous.low_balance, settings.low_balance),
+                (Some(prev), Some(next)) if next < prev
+            );
         // Persist & validate first inside fast lock, then apply OS autostart outside lock.
-        {
+        let currently_online = {
             let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
             data.store
                 .save_settings(settings.clone())
@@ -780,10 +947,22 @@ impl Runtime {
             if !previous.keep_alive && settings.keep_alive {
                 data.machine.resume();
             }
+            if balance_cutoff_relaxed
+                && data.error_feedback.as_ref().is_some_and(|fb| {
+                    matches!(
+                        fb.code.as_str(),
+                        "LOW_BALANCE_DISCONNECTED" | "LOW_BALANCE_LOGOUT_FAILED"
+                    )
+                })
+            {
+                data.error = None;
+                data.error_feedback = None;
+            }
             if keepalive_changed {
                 data.revision = data.revision.wrapping_add(1);
             }
-        }
+            data.machine.state() == State::Online
+        };
         if let Err(error) = crate::platform::set_autostart(app, &previous, &settings) {
             let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
             let _ = data.store.save_settings(previous);
@@ -798,6 +977,12 @@ impl Runtime {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 let _ = runtime.trigger(&app, Trigger::Poll).await;
+            });
+        } else if balance_cutoff_armed && currently_online {
+            let runtime = self.clone();
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = runtime.trigger(&app, Trigger::Manual).await;
             });
         }
         if !previous.auto_sync_cli && settings.auto_sync_cli {

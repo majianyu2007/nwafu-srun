@@ -60,6 +60,7 @@ pub struct Settings {
     pub retries: u32,
     pub notification: String,
     pub low_balance: Option<f64>,
+    pub disconnect_on_low_balance: bool,
     pub theme: String,
     pub locale: String,
     pub autostart: bool,
@@ -74,7 +75,8 @@ impl Default for Settings {
             keep_alive: false, authenticate_on_open: false, poll_secs: 60,
             network_trigger: true, wake_trigger: true, off_campus: "idle".into(),
             pause_on_logout: true, retries: 3, notification: "important".into(),
-            low_balance: Some(5.0), theme: "system".into(), locale: "zh-CN".into(),
+            low_balance: Some(5.0), disconnect_on_low_balance: false,
+            theme: "system".into(), locale: "zh-CN".into(),
             autostart: false, start_hidden: false, close_to_tray: true,
             auto_sync_cli: false,
         }
@@ -613,6 +615,25 @@ mod tests {
         let mut settings = Settings::default();
         settings.poll_secs = 4;
         assert!(store.save_settings(settings).is_err());
+    }
+
+    #[test]
+    fn disconnect_on_low_balance_defaults_false_and_persists() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = open(&temp);
+        assert!(!store.config().settings.disconnect_on_low_balance);
+        let mut settings = store.config().settings.clone();
+        settings.low_balance = Some(10.0);
+        settings.disconnect_on_low_balance = true;
+        store.save_settings(settings).unwrap();
+        drop(store);
+        let reopened = open(&temp);
+        assert!(reopened.config().settings.disconnect_on_low_balance);
+        assert_eq!(reopened.config().settings.low_balance, Some(10.0));
+        // Backward compatibility: older JSON lacking disconnect_on_low_balance deserializes safely.
+        let legacy: Settings = serde_json::from_str(r#"{"low_balance":5.0}"#).unwrap();
+        assert!(!legacy.disconnect_on_low_balance);
+        assert_eq!(legacy.low_balance, Some(5.0));
     }
 
     #[test]

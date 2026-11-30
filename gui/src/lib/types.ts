@@ -19,6 +19,7 @@ export interface Settings {
   retries: number;
   notification: 'important' | 'all' | 'off';
   low_balance: number | null;
+  disconnect_on_low_balance: boolean;
   theme: 'system' | 'light' | 'dark';
   locale: 'zh-CN' | 'en';
   autostart: boolean;
@@ -59,6 +60,7 @@ export interface Snapshot {
   config: GuiConfig;
   state: string;
   info: LoginInfo | null;
+  last_balance: string | null;
   logs: LogEntry[];
   can_import: boolean;
   desktop: boolean;

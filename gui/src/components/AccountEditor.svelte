@@ -76,9 +76,9 @@
         <span>{$t('出口接口（可选）', 'Bind interface (optional)')}</span>
         <input bind:value={draft.bind.interface} placeholder="eth0" autocomplete="off" spellcheck="false" />
       </label>
-      <label class="toggle full-width">
+      <label class="modal-toggle full-width">
         <span>{$t('手动登录前先注销旧会话', 'Logout before manual login')}</span>
-        <input type="checkbox" role="switch" bind:checked={draft.force} />
+        <input class="switch" type="checkbox" role="switch" bind:checked={draft.force} />
       </label>
     </fieldset>
     {#if $runtime.error}<p class="error" role="alert">{$runtime.error}</p>{/if}
