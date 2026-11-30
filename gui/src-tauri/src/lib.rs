@@ -38,6 +38,8 @@ fn snapshot(runtime: tauri::State<'_, Runtime>) -> Snapshot {
 
 #[tauri::command]
 fn window_ready(app: AppHandle) {
+    #[cfg(target_os = "ios")]
+    mobile::lock_ios_webview();
     spawn_trigger(&app, Trigger::Open);
 }
 

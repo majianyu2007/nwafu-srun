@@ -83,6 +83,25 @@ pub extern "C" fn srun_mobile_action(
 }
 
 #[cfg(target_os = "ios")]
+static IOS_LOCK_WEBVIEW: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn srun_mobile_register_lock_webview(cb: extern "C" fn()) {
+    IOS_LOCK_WEBVIEW.store(cb as usize, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(target_os = "ios")]
+pub fn lock_ios_webview() {
+    let addr = IOS_LOCK_WEBVIEW.load(std::sync::atomic::Ordering::SeqCst);
+    if addr != 0 {
+        let cb: extern "C" fn() = unsafe { std::mem::transmute(addr) };
+        cb();
+    }
+}
+
+#[cfg(target_os = "ios")]
 pub fn activate_ios_callbacks<R: Runtime>(
     app: &AppHandle<R>,
     handler: impl Fn(&AppHandle<R>, MobileEvent, Option<DoneCallback>) + Send + Sync + 'static,

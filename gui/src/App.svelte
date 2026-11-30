@@ -10,6 +10,7 @@
   type Page = 'overview' | 'sessions' | 'diagnostics' | 'settings';
   let page = $state<Page>('overview');
   let mainEl = $state<HTMLElement>();
+  let contentEl = $state<HTMLElement>();
   const pages: Page[] = ['overview', 'sessions', 'diagnostics', 'settings'];
   const titles = $derived({
     overview: $t('概览', 'Overview'),
@@ -51,6 +52,7 @@
     page = next;
     window.history.replaceState(null, '', `#${next}`);
     mainEl?.scrollTo(0, 0);
+    contentEl?.scrollTo(0, 0);
     window.scrollTo(0, 0);
   }
 
@@ -141,11 +143,11 @@
   </aside>
 
   <main id="main-content" bind:this={mainEl}>
-    <header class="topbar" data-tauri-drag-region>
-      <h1 data-tauri-drag-region>{titles[page]}</h1>
+    <header class="topbar" data-tauri-drag-region={snapshot?.desktop ? '' : undefined}>
+      <h1 data-tauri-drag-region={snapshot?.desktop ? '' : undefined}>{titles[page]}</h1>
     </header>
 
-    <div class="content-body">
+    <div class="content-body" bind:this={contentEl}>
       {#if error}
         <div class="callout" class:callout-warning={isWarningCallout} class:callout-danger={!isWarningCallout} role="alert">
           <div class="callout-body">

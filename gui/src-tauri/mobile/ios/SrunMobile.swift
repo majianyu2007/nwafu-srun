@@ -1,6 +1,10 @@
 import AppIntents
 import Foundation
 import UIKit
+import WebKit
+
+@_silgen_name("srun_mobile_register_lock_webview")
+private func srunMobileRegisterLockWebview(_ cb: @convention(c) () -> Void)
 
 @_silgen_name("srun_mobile_event")
 private func srunMobileEvent(_ action: Int32)
@@ -50,13 +54,55 @@ private func runMobileAction(_ code: Int32) async -> Bool {
     }
 }
 
+private func lockWebViews(in view: UIView) {
+    if let webView = view as? WKWebView {
+        let sv = webView.scrollView
+        sv.bounces = false
+        sv.alwaysBounceVertical = false
+        sv.alwaysBounceHorizontal = false
+        sv.isScrollEnabled = false
+        sv.showsHorizontalScrollIndicator = false
+        sv.showsVerticalScrollIndicator = false
+        sv.contentInsetAdjustmentBehavior = .never
+        sv.pinchGestureRecognizer?.isEnabled = false
+        sv.isDirectionalLockEnabled = true
+    }
+    for subview in view.subviews {
+        lockWebViews(in: subview)
+    }
+}
+
+private func configureIosWebViews() {
+    DispatchQueue.main.async {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                lockWebViews(in: window)
+            }
+        }
+    }
+}
+
 @_cdecl("srun_mobile_observe_foreground")
 public func srunMobileObserveForeground() {
+    srunMobileRegisterLockWebview {
+        configureIosWebViews()
+    }
     _ = NotificationCenter.default.addObserver(
         forName: UIApplication.didBecomeActiveNotification,
         object: nil,
         queue: .main
-    ) { _ in srunMobileEvent(1) }
+    ) { _ in
+        configureIosWebViews()
+        srunMobileEvent(1)
+    }
+    _ = NotificationCenter.default.addObserver(
+        forName: UIWindow.didBecomeKeyNotification,
+        object: nil,
+        queue: .main
+    ) { _ in
+        configureIosWebViews()
+    }
 }
 
 @available(iOS 16.0, *)
