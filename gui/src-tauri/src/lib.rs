@@ -14,7 +14,9 @@ use nwafu_srun_core::{
     keepalive::Trigger,
     store::{Account, Settings, Store},
 };
-use tauri::{AppHandle, Manager, RunEvent, WebviewWindowBuilder};
+#[cfg(desktop)]
+use tauri::RunEvent;
+use tauri::{AppHandle, Manager, WebviewWindowBuilder};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_deep_link::DeepLinkExt;
 

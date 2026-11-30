@@ -74,10 +74,8 @@ pub extern "C" fn srun_mobile_action(
     ctx: *mut std::ffi::c_void,
     completion: extern "C" fn(*mut std::ffi::c_void, bool),
 ) {
-    struct SendPtr(*mut std::ffi::c_void);
-    unsafe impl Send for SendPtr {}
-    let ptr = SendPtr(ctx);
-    let done: DoneCallback = Box::new(move |ok| completion(ptr.0, ok));
+    let addr = ctx as usize;
+    let done: DoneCallback = Box::new(move |ok| completion(addr as *mut std::ffi::c_void, ok));
     match decode_ios_event(code) {
         Some(event) => dispatch_ios_event(event, Some(done)),
         None => done(false),

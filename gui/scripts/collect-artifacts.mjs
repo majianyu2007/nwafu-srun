@@ -82,7 +82,12 @@ if (platform === 'android') {
         ? ['.msi', '.exe']
         : ['.deb', '.rpm', '.AppImage'];
   for (const extension of extensions) {
-    const matches = files.filter((file) => extname(file) === extension);
+    const matches = files.filter((file) => {
+      if (extname(file) !== extension) return false;
+      // Ignore temporary read-write disk images left behind by interrupted macOS bundle_dmg.sh runs.
+      if (extension === '.dmg' && basename(file).startsWith('rw.')) return false;
+      return true;
+    });
     if (matches.length !== 1) {
       throw new Error(`Expected one ${extension} artifact, got ${matches.length}`);
     }

@@ -1,6 +1,8 @@
+#[cfg(desktop)]
+use std::time::Duration;
 use std::{
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use nwafu_srun_core::{
@@ -883,4 +885,5 @@ pub fn spawn_trigger(app: &AppHandle, trigger: Trigger) {
     });
 }
 
+#[cfg(desktop)]
 pub const NETWORK_DEBOUNCE: Duration = Duration::from_millis(2500);
