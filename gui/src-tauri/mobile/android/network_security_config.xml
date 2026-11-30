@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">portal.nwafu.edu.cn</domain>
+        <domain includeSubdomains="false">service.nwafu.edu.cn</domain>
+        <domain includeSubdomains="false">172.26.8.11</domain>
+        <domain includeSubdomains="false">172.26.8.13</domain>
+    </domain-config>
+    <debug-overrides>
+        <trust-anchors>
+            <certificates src="user" />
+        </trust-anchors>
+    </debug-overrides>
+</network-security-config>
