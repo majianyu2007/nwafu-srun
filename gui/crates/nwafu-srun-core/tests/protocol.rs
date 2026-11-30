@@ -163,7 +163,10 @@ impl LocalServer {
                 let deadline = Instant::now() + Duration::from_secs(3);
                 let mut stream = loop {
                     match listener.accept() {
-                        Ok((stream, _)) => break stream,
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            break stream;
+                        }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             assert!(Instant::now() < deadline, "missing scripted request");
                             thread::sleep(Duration::from_millis(2));
@@ -344,4 +347,16 @@ async fn end_all_only_disconnects_account_list_and_mac_updates_are_idempotent() 
     ss.unbind_mac_auth("aa:bb:cc:dd:ee:01").await.unwrap();
     let requests = server.finish();
     assert_eq!(requests.iter().filter(|request| request.starts_with("POST ")).count(), 1);
+}
+
+#[test]
+fn off_campus_fallback_timeout_is_not_proxy_conflict() {
+    let off_campus = SrunError::PortalUnreachable("172.26.8.11 get IP: request timed out".into());
+    assert!(!off_campus.is_proxy_conflict());
+
+    let fake_ip = SrunError::PortalUnreachable("portal.nwafu.edu.cn get IP: connection to fake-IP 198.18.x.x failed".into());
+    assert!(fake_ip.is_proxy_conflict());
+
+    let domain_timeout = SrunError::PortalUnreachable("portal.nwafu.edu.cn login: request timed out".into());
+    assert!(domain_timeout.is_proxy_conflict());
 }

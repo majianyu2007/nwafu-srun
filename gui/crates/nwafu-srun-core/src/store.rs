@@ -136,7 +136,10 @@ pub struct Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        self.key.fill(0);
+        for byte in &mut self.key {
+            // Volatile zeroization prevents the optimizer from eliding key wipe on drop.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
     }
 }
 
@@ -300,8 +303,9 @@ impl Store {
         }
         let (mut next, account) = self.account_update(account, Some(password))?;
         next.config.active_id = Some(account.id.clone());
-        next.config.settings.authenticate_on_open = cli.get("auto_auth")
-            .and_then(Value::as_bool).unwrap_or(false);
+        if let Some(auto_auth) = cli.get("auto_auth").and_then(Value::as_bool) {
+            next.config.settings.authenticate_on_open = auto_auth;
+        }
         if let Some(retries) = cli.get("retries") {
             next.config.settings.retries = retries.as_u64()
                 .and_then(|n| u32::try_from(n).ok())
@@ -392,6 +396,9 @@ fn nonempty_string<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str
 
 fn read_cli(path: &Path) -> Result<Map<String, Value>> {
     let bytes = fs::read(path)?;
+    if bytes.is_empty() {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+    }
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| StoreError::Invalid("invalid CLI configuration"))?;
     let map = value.as_object().ok_or(StoreError::Invalid("CLI config must be an object"))?;
     match map.get("version") {
@@ -459,7 +466,11 @@ fn set_private(path: &Path, directory: bool) -> Result<()> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows_sys::Win32::Security::{SetFileSecurityW, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION};
-    let sddl = if directory { "D:P(A;OICI;FA;;;OW)" } else { "D:P(A;;FA;;;OW)" };
+    let sddl = if directory {
+        "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    } else {
+        "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)"
+    };
     let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
     let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut descriptor = std::ptr::null_mut();

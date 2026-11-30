@@ -33,6 +33,9 @@ pub(crate) fn request_error_message(error: reqwest::Error) -> String {
     let mut source = error.source();
     while let Some(cause) = source {
         let message = cause.to_string().to_ascii_lowercase();
+        if message.contains("198.18.") {
+            return "connection to fake-IP 198.18.x.x failed".to_string();
+        }
         if message.contains("connection reset") || message.contains("forcibly closed") {
             return "connection reset by peer".to_string();
         }

@@ -51,12 +51,19 @@ pub enum ResultKind {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Settlement {
+    pub changed: bool,
+    pub reconnected: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Keepalive {
     state: State,
     unreachable: u8,
     failures: u32,
     wait_for_network: bool,
+    was_reconnecting: bool,
     attention: Option<State>,
 }
 
@@ -72,6 +79,26 @@ impl Keepalive {
                 && (self.state != State::ProxyConflict || trigger != Trigger::Poll))
     }
 
+    pub fn resume(&mut self) {
+        if matches!(self.state, State::Paused | State::AuthFailed | State::ProxyConflict) || self.wait_for_network {
+            self.state = State::Stopped;
+            self.wait_for_network = false;
+            self.failures = 0;
+            self.unreachable = 0;
+        }
+    }
+
+    pub fn reconcile_online(&mut self) -> bool {
+        let changed = self.state != State::Online;
+        self.state = State::Online;
+        self.unreachable = 0;
+        self.failures = 0;
+        self.wait_for_network = false;
+        self.was_reconnecting = false;
+        self.attention = Some(State::Online);
+        changed
+    }
+
     pub fn begin(&mut self, trigger: Trigger) -> bool {
         if !self.allows(trigger) {
             return false;
@@ -81,15 +108,17 @@ impl Keepalive {
             self.unreachable = 0;
         }
         self.wait_for_network = false;
+        self.was_reconnecting = false;
         self.state = State::Probing;
         true
     }
 
     pub fn reconnecting(&mut self) {
+        self.was_reconnecting = true;
         self.state = State::Reconnecting;
     }
 
-    pub fn settled(&mut self, result: ResultKind) -> bool {
+    pub fn settled(&mut self, result: ResultKind) -> Settlement {
         self.unreachable = match result {
             ResultKind::Unreachable => self.unreachable.saturating_add(1),
             _ => 0,
@@ -105,9 +134,11 @@ impl Keepalive {
             ResultKind::BadCredentials => State::AuthFailed,
             _ => State::Offline,
         };
+        let reconnected = self.was_reconnecting && self.state == State::Online;
+        self.was_reconnecting = false;
         let changed = self.attention != Some(self.state);
         self.attention = Some(self.state);
-        changed
+        Settlement { changed, reconnected }
     }
 
     pub fn logged_out(&mut self, pause: bool) {
@@ -179,5 +210,27 @@ mod tests {
             engine.settled(ResultKind::Failed);
             assert_eq!(engine.next_delay(60, 3, "poll"), Some(Duration::from_secs(seconds)));
         }
+    }
+
+    #[test]
+    fn reconnect_and_resume_transitions_are_reported() {
+        let mut engine = Keepalive::default();
+        assert!(engine.begin(Trigger::Open));
+        let first = engine.settled(ResultKind::Online);
+        assert!(first.changed && !first.reconnected);
+
+        assert!(engine.begin(Trigger::Poll));
+        engine.reconnecting();
+        let recovered = engine.settled(ResultKind::Online);
+        assert!(!recovered.changed && recovered.reconnected);
+
+        engine.logged_out(true);
+        assert!(!engine.allows(Trigger::Poll));
+        assert!(engine.reconcile_online());
+        assert_eq!(engine.state(), State::Online);
+
+        engine.logged_out(true);
+        engine.resume();
+        assert!(engine.allows(Trigger::Poll));
     }
 }

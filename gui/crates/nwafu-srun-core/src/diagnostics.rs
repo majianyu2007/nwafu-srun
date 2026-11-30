@@ -28,13 +28,15 @@ pub struct DiagnosticResult {
 /// redirects, uses environment proxies, or disables certificate verification.
 /// Row names are localization keys, and row ordering is deterministic.
 pub async fn run(bind: &BindOptions) -> Vec<DiagnosticResult> {
+    let portal_fallback_url = format!("http://{PORTAL_FALLBACK}");
+    let service_fallback_url = format!("https://{SELF_SERVICE_FALLBACK}");
     let (portal, service, portal_direct, service_direct, dns1, dns2, system) = tokio::join!(
-        timed("portal_https", http_probe(PORTAL_DOMAIN, PORTAL_HOST, None, bind)),
-        timed("service_https", http_probe(SELF_SERVICE_DOMAIN, SERVICE_HOST, None, bind)),
-        timed("portal_direct", http_probe(PORTAL_DOMAIN, PORTAL_HOST, Some(PORTAL_FALLBACK), bind)),
-        timed("service_direct", http_probe(SELF_SERVICE_DOMAIN, SERVICE_HOST, Some(SELF_SERVICE_FALLBACK), bind)),
-        timed("campus_dns_primary", campus_dns(CAMPUS_DNS_SERVERS[0])),
-        timed("campus_dns_secondary", campus_dns(CAMPUS_DNS_SERVERS[1])),
+        timed("portal_https", http_probe(PORTAL_DOMAIN, PORTAL_HOST, None, false, bind)),
+        timed("service_https", http_probe(SELF_SERVICE_DOMAIN, SERVICE_HOST, None, false, bind)),
+        timed("portal_direct", http_probe(&portal_fallback_url, PORTAL_HOST, None, true, bind)),
+        timed("service_direct", http_probe(&service_fallback_url, SERVICE_HOST, None, true, bind)),
+        timed("campus_dns_primary", campus_dns(CAMPUS_DNS_SERVERS[0], bind)),
+        timed("campus_dns_secondary", campus_dns(CAMPUS_DNS_SERVERS[1], bind)),
         system_dns(),
     );
     let mut rows = vec![portal, service, portal_direct, service_direct, dns1, dns2];
@@ -48,7 +50,13 @@ async fn timed(name: &str, future: impl Future<Output = bool>) -> DiagnosticResu
     DiagnosticResult { name: name.into(), ok, ms: elapsed_ms(start) }
 }
 
-async fn http_probe(domain: &str, host: &str, pinned: Option<&str>, bind: &BindOptions) -> bool {
+async fn http_probe(
+    base_url: &str,
+    host: &str,
+    pinned: Option<&str>,
+    allow_invalid_cert: bool,
+    bind: &BindOptions,
+) -> bool {
     let bind = bind.normalized();
     if bind.validate().is_err() { return false; }
     let Ok(local) = bind.parse_local_ip() else { return false; };
@@ -57,6 +65,9 @@ async fn http_probe(domain: &str, host: &str, pinned: Option<&str>, bind: &BindO
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(DEADLINE)
         .timeout(DEADLINE);
+    if allow_invalid_cert {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
     if let Some(local) = local { builder = builder.local_address(local); }
     #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "fuchsia"))]
     if !bind.interface.is_empty() { builder = builder.interface(&bind.interface); }
@@ -66,14 +77,14 @@ async fn http_probe(domain: &str, host: &str, pinned: Option<&str>, bind: &BindO
     }
     let Ok(client) = builder.build() else { return false; };
     let path = if host == PORTAL_HOST { "/cgi-bin/rad_user_info" } else { "/" };
-    match client.get(format!("{domain}{path}")).send().await {
+    match client.get(format!("{base_url}{path}")).send().await {
         Ok(response) => response.status().is_success() || response.status().is_redirection(),
         Err(_) => false,
     }
 }
 
-async fn campus_dns(server: &str) -> bool {
-    let ips = query_a_records(PORTAL_HOST, server, DEADLINE).await;
+async fn campus_dns(server: &str, bind: &BindOptions) -> bool {
+    let ips = query_a_records(PORTAL_HOST, server, DEADLINE, bind).await;
     !ips.is_empty() && ips.iter().all(|ip| !is_fake_ip(IpAddr::V4(*ip)))
 }
 

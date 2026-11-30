@@ -136,7 +136,7 @@ pub fn parse_login_info(body: &str, ip: &str) -> Result<LoginInfo, SrunError> {
     let balance = RE_BALANCE
         .captures(body)
         .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
+        .map(|m| m.as_str().trim().trim_matches('"').to_string())
         .unwrap_or_else(|| "0.00".to_string());
 
     let used_mb = RE_SUM_BYTES
@@ -253,6 +253,7 @@ impl SrunClient {
     }
 
     async fn get_text(&self, url: &str, headers: Option<HeaderMap>, op: &str) -> Result<String, SrunError> {
+        let host = self.portal_host();
         let mut req = self.http.get(url);
         if let Some(h) = headers {
             req = req.headers(h);
@@ -260,10 +261,10 @@ impl SrunClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| SrunError::PortalUnreachable(format!("portal.nwafu {op}: {}", request_error_message(e))))?;
+            .map_err(|e| SrunError::PortalUnreachable(format!("{host} {op}: {}", request_error_message(e))))?;
         resp.text()
             .await
-            .map_err(|e| SrunError::PortalUnreachable(format!("portal.nwafu {op} read body: {}", request_error_message(e))))
+            .map_err(|e| SrunError::PortalUnreachable(format!("{host} {op} read body: {}", request_error_message(e))))
     }
 
     /// Fetches the current client IP from the portal login page.
@@ -429,7 +430,7 @@ impl SrunClient {
                 return Ok(LoginInfo {
                     username: self.username.clone(),
                     ip: self.ip.clone(),
-                    balance: "0.00".to_string(),
+                    balance: String::new(),
                     used_mb: 0.0,
                     mac: self.mac.clone(),
                 });

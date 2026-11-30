@@ -19,25 +19,43 @@ pub fn is_fake_ip(ip: IpAddr) -> bool {
 }
 
 /// Sends a minimal RFC 1035 UDP DNS A-record query directly to `dns_server:53`.
-pub async fn query_a_records(host: &str, dns_server: &str, dur: Duration) -> Vec<Ipv4Addr> {
+pub async fn query_a_records(
+    host: &str,
+    dns_server: &str,
+    dur: Duration,
+    bind: &BindOptions,
+) -> Vec<Ipv4Addr> {
     let Ok(server_ip) = dns_server.parse::<IpAddr>() else {
         return Vec::new();
     };
-    let bind_addr: SocketAddr = match server_ip {
-        IpAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
-        IpAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
+    let local_ip = bind.normalized().parse_local_ip().ok().flatten();
+    let bind_addr: SocketAddr = match (local_ip, server_ip) {
+        (Some(IpAddr::V4(v4)), IpAddr::V4(_)) => SocketAddr::new(IpAddr::V4(v4), 0),
+        (Some(IpAddr::V6(v6)), IpAddr::V6(_)) => SocketAddr::new(IpAddr::V6(v6), 0),
+        (_, IpAddr::V4(_)) => SocketAddr::from(([0, 0, 0, 0], 0)),
+        (_, IpAddr::V6(_)) => SocketAddr::from(([0u16; 8], 0)),
     };
     let Ok(socket) = UdpSocket::bind(bind_addr).await else {
         return Vec::new();
     };
     let target = SocketAddr::new(server_ip, 53);
-    let packet = build_dns_a_query(host, 0x4E57);
+    let tx_id: u16 = rand::random();
+    let packet = build_dns_a_query(host, tx_id);
 
     let fut = async {
         socket.send_to(&packet, target).await.ok()?;
         let mut buf = [0u8; 512];
-        let (len, _) = socket.recv_from(&mut buf).await.ok()?;
-        Some(parse_dns_a_response(&buf[..len], 0x4E57))
+        loop {
+            let (len, peer) = socket.recv_from(&mut buf).await.ok()?;
+            if peer != target {
+                continue;
+            }
+            let ips = parse_dns_a_response(&buf[..len], tx_id);
+            if !ips.is_empty() {
+                return Some(ips);
+            }
+            return Some(Vec::new());
+        }
     };
 
     match timeout(dur, fut).await {
@@ -171,8 +189,11 @@ pub async fn resolve_base_url(
         .trim_start_matches("http://");
 
     for dns in CAMPUS_DNS_SERVERS {
-        let ips = query_a_records(host, dns, DNS_TIMEOUT).await;
+        let ips = query_a_records(host, dns, DNS_TIMEOUT, bind).await;
         for ip in ips {
+            if is_fake_ip(IpAddr::V4(ip)) {
+                continue;
+            }
             let ip_url = format!("{fallback_scheme}://{ip}{test_path}");
             if probe_url(&probe, &ip_url).await {
                 return format!("{fallback_scheme}://{ip}");

@@ -6,6 +6,9 @@ mod mobile;
 mod platform;
 mod runtime;
 
+#[cfg(desktop)]
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use nwafu_srun_core::{
     diagnostics::{self, DiagnosticResult},
     keepalive::Trigger,
@@ -16,6 +19,15 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_deep_link::DeepLinkExt;
 
 use runtime::{display_error, spawn_trigger, Runtime, Sessions, Snapshot, UiResult};
+
+#[cfg(desktop)]
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(desktop)]
+pub fn request_quit(app: &AppHandle) {
+    QUITTING.store(true, Ordering::SeqCst);
+    app.exit(0);
+}
 
 #[tauri::command]
 fn snapshot(runtime: tauri::State<'_, Runtime>) -> Snapshot {
@@ -43,28 +55,64 @@ async fn disconnect(app: AppHandle, runtime: tauri::State<'_, Runtime>) -> UiRes
 }
 
 #[tauri::command]
-async fn save_account(app: AppHandle, runtime: tauri::State<'_, Runtime>, account: Account, password: Option<String>) -> UiResult {
-    runtime.update_account(&app, |store| store.save_account(account, password).map(|_| ()).map_err(display_error)).await
+async fn save_account(
+    app: AppHandle,
+    runtime: tauri::State<'_, Runtime>,
+    account: Account,
+    password: Option<String>,
+) -> UiResult {
+    runtime
+        .update_account(&app, |store| {
+            store
+                .save_account(account, password)
+                .map(|_| ())
+                .map_err(display_error)
+        })
+        .await
 }
 
 #[tauri::command]
-async fn select_account(app: AppHandle, runtime: tauri::State<'_, Runtime>, id: String) -> UiResult {
-    runtime.update_account(&app, |store| store.select_account(&id).map_err(display_error)).await
+async fn select_account(
+    app: AppHandle,
+    runtime: tauri::State<'_, Runtime>,
+    id: String,
+) -> UiResult {
+    runtime
+        .update_account(&app, |store| {
+            store.select_account(&id).map_err(display_error)
+        })
+        .await
 }
 
 #[tauri::command]
-async fn delete_account(app: AppHandle, runtime: tauri::State<'_, Runtime>, id: String) -> UiResult {
-    runtime.update_account(&app, |store| store.delete_account(&id).map_err(display_error)).await
+async fn delete_account(
+    app: AppHandle,
+    runtime: tauri::State<'_, Runtime>,
+    id: String,
+) -> UiResult {
+    runtime
+        .update_account(&app, |store| {
+            store.delete_account(&id).map_err(display_error)
+        })
+        .await
 }
 
 #[tauri::command]
-async fn save_settings(app: AppHandle, runtime: tauri::State<'_, Runtime>, settings: Settings) -> UiResult {
+async fn save_settings(
+    app: AppHandle,
+    runtime: tauri::State<'_, Runtime>,
+    settings: Settings,
+) -> UiResult {
     runtime.save_settings(&app, settings).await
 }
 
 #[tauri::command]
 async fn import_cli(app: AppHandle, runtime: tauri::State<'_, Runtime>) -> UiResult {
-    runtime.update_account(&app, |store| store.import_cli().map(|_| ()).map_err(display_error)).await
+    runtime
+        .update_account(&app, |store| {
+            store.import_cli().map(|_| ()).map_err(display_error)
+        })
+        .await
 }
 
 #[tauri::command]
@@ -78,7 +126,11 @@ async fn sessions(runtime: tauri::State<'_, Runtime>) -> UiResult<Sessions> {
 }
 
 #[tauri::command]
-async fn end_session(app: AppHandle, runtime: tauri::State<'_, Runtime>, id: String) -> UiResult {
+async fn end_session(
+    app: AppHandle,
+    runtime: tauri::State<'_, Runtime>,
+    id: String,
+) -> UiResult {
     runtime.end_session(&app, &id).await
 }
 
@@ -88,7 +140,11 @@ async fn end_all_sessions(app: AppHandle, runtime: tauri::State<'_, Runtime>) ->
 }
 
 #[tauri::command]
-async fn set_mac_auth(app: AppHandle, runtime: tauri::State<'_, Runtime>, enabled: bool) -> UiResult {
+async fn set_mac_auth(
+    app: AppHandle,
+    runtime: tauri::State<'_, Runtime>,
+    enabled: bool,
+) -> UiResult {
     runtime.set_mac_auth(&app, enabled).await
 }
 
@@ -109,25 +165,45 @@ async fn copy_text(app: AppHandle, text: String) -> UiResult {
 
 fn show_main(app: &AppHandle) -> UiResult {
     if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
         window.show().map_err(display_error)?;
         return window.set_focus().map_err(display_error);
     }
-    let config = app.config().app.windows.first().expect("configured main window");
-    WebviewWindowBuilder::from_config(app, config).and_then(WebviewWindowBuilder::build).map_err(display_error)?;
+    let config = app
+        .config()
+        .app
+        .windows
+        .first()
+        .expect("configured main window");
+    WebviewWindowBuilder::from_config(app, config)
+        .and_then(WebviewWindowBuilder::build)
+        .map_err(display_error)?;
     Ok(())
 }
 
 fn link(app: &AppHandle, url: &tauri::Url) {
-    if url.scheme() != "nwafu-srun" || !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
+    if url.scheme() != "nwafu-srun"
+        || !matches!(url.path(), "" | "/")
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return;
     }
-    let Some(action @ ("connect" | "logout")) = url.host_str() else { return; };
+    let Some(action @ ("connect" | "logout")) = url.host_str() else {
+        return;
+    };
     let logout = action == "logout";
-    let Some(runtime) = app.try_state::<Runtime>() else { return; };
+    let Some(runtime) = app.try_state::<Runtime>() else {
+        return;
+    };
     let app = app.clone();
     let runtime = runtime.inner().clone();
     tauri::async_runtime::spawn(async move {
-        let result = if logout { runtime.disconnect(&app).await } else { runtime.connect(&app, false).await };
+        let result = if logout {
+            runtime.disconnect(&app).await
+        } else {
+            runtime.connect(&app, false).await
+        };
         if let Err(error) = result {
             runtime.log_system_error(&app, error);
         }
@@ -135,8 +211,13 @@ fn link(app: &AppHandle, url: &tauri::Url) {
 }
 
 #[cfg(mobile)]
-fn mobile_event(app: &AppHandle, event: mobile::MobileEvent) {
-    let Some(runtime) = app.try_state::<Runtime>() else { return; };
+fn mobile_event(app: &AppHandle, event: mobile::MobileEvent, done: Option<mobile::DoneCallback>) {
+    let Some(runtime) = app.try_state::<Runtime>() else {
+        if let Some(cb) = done {
+            cb(false);
+        }
+        return;
+    };
     let runtime = runtime.inner().clone();
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -144,15 +225,23 @@ fn mobile_event(app: &AppHandle, event: mobile::MobileEvent) {
         let result = match event {
             Connect => runtime.connect(&app, false).await,
             Logout => runtime.disconnect(&app).await,
-            Resume => runtime.trigger(&app, Trigger::Wake).await,
+            // Mobile foreground resume follows `authenticate_on_open` regardless of desktop wake_trigger.
+            Resume => runtime.trigger(&app, Trigger::Open).await,
             NetworkChanged => runtime.trigger(&app, Trigger::Network).await,
             #[cfg(target_os = "android")]
-            ServiceStopped => runtime.service_stopped(&app).await,
+            ServiceStopped => {
+                runtime.service_stopped(&app);
+                Ok(())
+            }
             #[allow(unreachable_patterns)]
             _ => Ok(()),
         };
+        let ok = result.is_ok();
         if let Err(error) = result {
             runtime.log_system_error(&app, error);
+        }
+        if let Some(cb) = done {
+            cb(ok);
         }
     });
 }
@@ -162,8 +251,15 @@ pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
     let builder = builder
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| { let _ = show_main(app); }))
-        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--autostart"])));
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if !args.iter().any(|arg| arg.starts_with("nwafu-srun://")) {
+                let _ = show_main(app);
+            }
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--autostart"]),
+        ));
     let builder = builder
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -171,9 +267,26 @@ pub fn run() {
     #[cfg(mobile)]
     let builder = builder.plugin(mobile::init(mobile_event));
     builder
-        .invoke_handler(tauri::generate_handler![snapshot, window_ready, connect, probe, disconnect,
-            save_account, select_account, delete_account, save_settings, import_cli, export_cli,
-            sessions, end_session, end_all_sessions, set_mac_auth, diagnostics, proxy_rules, copy_text])
+        .invoke_handler(tauri::generate_handler![
+            snapshot,
+            window_ready,
+            connect,
+            probe,
+            disconnect,
+            save_account,
+            select_account,
+            delete_account,
+            save_settings,
+            import_cli,
+            export_cli,
+            sessions,
+            end_session,
+            end_all_sessions,
+            set_mac_auth,
+            diagnostics,
+            proxy_rules,
+            copy_text
+        ])
         .setup(|app| {
             #[cfg(desktop)]
             let store = Store::open(Store::default_dir()?)?;
@@ -188,50 +301,70 @@ pub fn run() {
                 use tauri::Listener;
                 let handle = app.handle().clone();
                 app.listen("srun:mobile-error", move |event| {
-                    handle.state::<Runtime>().log_system_error(&handle, event.payload());
+                    handle
+                        .state::<Runtime>()
+                        .log_system_error(&handle, event.payload());
                 });
+                mobile::start_android_bridge(app.handle());
                 platform::start_service_sync(app.handle(), &runtime);
             }
+            #[cfg(target_os = "ios")]
+            mobile::activate_ios_callbacks(app.handle(), mobile_event);
             runtime.start(app.handle().clone());
             let handle = app.handle().clone();
             app.deep_link().on_open_url(move |event| {
-                for url in event.urls() { link(&handle, &url); }
+                for url in event.urls() {
+                    link(&handle, &url);
+                }
             });
             if let Ok(Some(urls)) = app.deep_link().get_current() {
-                for url in urls { link(app.handle(), &url); }
+                for url in urls {
+                    link(app.handle(), &url);
+                }
             }
             #[cfg(desktop)]
-            let hidden = runtime.settings().start_hidden && std::env::args_os().any(|arg| arg == "--autostart");
+            let hidden = runtime.settings().start_hidden
+                && std::env::args_os().any(|arg| arg == "--autostart");
             #[cfg(mobile)]
             let hidden = false;
             if !hidden {
                 show_main(app.handle()).map_err(std::io::Error::other)?;
             } else {
-                spawn_trigger(app.handle(), Trigger::Poll);
+                spawn_trigger(app.handle(), Trigger::Open);
             }
             Ok(())
         })
         .on_window_event(|_window, _event| {
             #[cfg(desktop)]
-            if let tauri::WindowEvent::CloseRequested { api, .. } = _event {
+            if let tauri::WindowEvent::CloseRequested { .. } = _event {
                 let runtime = _window.state::<Runtime>();
-                if runtime.settings().close_to_tray {
-                    api.prevent_close();
-                    if let Err(error) = _window.destroy() {
-                        runtime.log_system_error(_window.app_handle(), error);
-                    }
-                } else {
-                    _window.app_handle().exit(0);
+                if !runtime.settings().close_to_tray {
+                    request_quit(_window.app_handle());
                 }
+                // When close_to_tray is enabled, allowing CloseRequested to proceed naturally
+                // destroys the WebView cleanly without re-entrant teardown while RunEvent::ExitRequested
+                // keeps the resident Rust daemon & tray running.
             }
         })
         .build(tauri::generate_context!())
         .expect("start NWAFU Srun")
         .run(|_app, event| match event {
             #[cfg(desktop)]
-            RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
+            RunEvent::ExitRequested { code: None, api, .. } => {
+                let close_to_tray = _app
+                    .try_state::<Runtime>()
+                    .is_some_and(|r| r.settings().close_to_tray);
+                if close_to_tray
+                    && !QUITTING.load(Ordering::SeqCst)
+                    && _app.webview_windows().is_empty()
+                {
+                    api.prevent_exit();
+                }
+            }
             #[cfg(target_os = "macos")]
-            RunEvent::Reopen { .. } => { let _ = show_main(_app); }
+            RunEvent::Reopen { .. } => {
+                let _ = show_main(_app);
+            }
             _ => {}
         });
 }

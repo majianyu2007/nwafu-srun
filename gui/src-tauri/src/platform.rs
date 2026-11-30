@@ -15,7 +15,12 @@ pub fn set_autostart(app: &AppHandle, old: &Settings, new: &Settings) -> UiResul
 }
 
 pub fn notify(app: &AppHandle, message: &str) {
-    let _ = app.notification().builder().title("NWAFU Srun").body(message).show();
+    let _ = app
+        .notification()
+        .builder()
+        .title("NWAFU Srun")
+        .body(message)
+        .show();
 }
 
 pub fn publish(app: &AppHandle, runtime: &Runtime) {
@@ -27,7 +32,9 @@ pub fn publish(app: &AppHandle, runtime: &Runtime) {
         if let Some(sync) = app.try_state::<AndroidSync>() {
             let status = runtime.service_status();
             sync.0.send_if_modified(|previous| {
-                if *previous == status { return false; }
+                if *previous == status {
+                    return false;
+                }
                 *previous = status;
                 true
             });
@@ -38,7 +45,10 @@ pub fn publish(app: &AppHandle, runtime: &Runtime) {
 }
 
 #[cfg(target_os = "android")]
-struct AndroidSync(tokio::sync::watch::Sender<(bool, &'static str)>);
+type AndroidStatus = (bool, &'static str, String, String, String);
+
+#[cfg(target_os = "android")]
+struct AndroidSync(tokio::sync::watch::Sender<AndroidStatus>);
 
 #[cfg(target_os = "android")]
 pub fn start_service_sync(app: &AppHandle, runtime: &Runtime) {
@@ -49,8 +59,10 @@ pub fn start_service_sync(app: &AppHandle, runtime: &Runtime) {
     let runtime = runtime.clone();
     tauri::async_runtime::spawn(async move {
         loop {
-            let (enabled, state) = *rx.borrow_and_update();
-            if let Err(error) = crate::mobile::sync(&app, enabled, state).await {
+            let (enabled, state, ip, balance, locale) = rx.borrow_and_update().clone();
+            if let Err(error) =
+                crate::mobile::sync(&app, enabled, state, &ip, &balance, &locale).await
+            {
                 runtime.log_system_error(&app, error);
             }
             if rx.changed().await.is_err() {

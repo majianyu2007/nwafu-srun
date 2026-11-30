@@ -4,7 +4,7 @@ use n0_watcher::Watcher;
 use nwafu_srun_core::keepalive::{State, Trigger};
 use tauri::{
     image::Image,
-    menu::{CheckMenuItem, Menu, MenuItem, Submenu},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::TrayIconBuilder,
     AppHandle, Manager,
 };
@@ -25,14 +25,24 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
             match id {
                 "open" => {
                     if let Err(error) = crate::show_main(app) {
-                        crate::platform::notify(app, &display_error(error));
+                        if let Some(runtime) = app.try_state::<Runtime>() {
+                            runtime.log_system_error(app, &error);
+                            if runtime.settings().notification != "off" {
+                                crate::platform::notify(app, &display_error(error));
+                            }
+                        }
                     }
                     return;
                 }
-                "quit" => { app.exit(0); return; }
+                "quit" => {
+                    crate::request_quit(app);
+                    return;
+                }
                 _ => {}
             }
-            let Some(runtime) = app.try_state::<Runtime>() else { return; };
+            let Some(runtime) = app.try_state::<Runtime>() else {
+                return;
+            };
             let runtime = runtime.inner().clone();
             let app = app.clone();
             let id = id.to_owned();
@@ -46,12 +56,18 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
                         runtime.save_settings(&app, settings).await
                     }
                     id if id.starts_with("account:") => {
-                        runtime.update_account(&app, |store| store.select_account(&id[8..]).map_err(display_error)).await
+                        runtime
+                            .update_account(&app, |store| {
+                                store.select_account(&id[8..]).map_err(display_error)
+                            })
+                            .await
                     }
                     _ => Ok(()),
                 };
                 if let Err(error) = result {
-                    crate::platform::notify(&app, &error);
+                    if runtime.settings().notification != "off" {
+                        crate::platform::notify(&app, &error);
+                    }
                 }
             });
         })
@@ -64,14 +80,21 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
 pub fn set_autostart(app: &AppHandle, enabled: bool) -> UiResult {
     use tauri_plugin_autostart::ManagerExt;
     let manager = app.autolaunch();
-    if enabled { manager.enable() } else { manager.disable() }.map_err(display_error)
+    if enabled {
+        manager.enable()
+    } else {
+        manager.disable()
+    }
+    .map_err(display_error)
 }
 
 pub fn refresh(app: &AppHandle) {
     let app = app.clone();
     let dispatcher = app.clone();
     let _ = dispatcher.run_on_main_thread(move || {
-        let (Some(tray), Some(runtime)) = (app.tray_by_id(TRAY), app.try_state::<Runtime>()) else { return; };
+        let (Some(tray), Some(runtime)) = (app.tray_by_id(TRAY), app.try_state::<Runtime>()) else {
+            return;
+        };
         if let Ok((menu, tooltip, state)) = menu(&app, &runtime) {
             let _ = tray.set_menu(Some(menu));
             let _ = tray.set_tooltip(Some(tooltip));
@@ -89,48 +112,99 @@ fn menu(app: &AppHandle, runtime: &Runtime) -> tauri::Result<(Menu<tauri::Wry>, 
     let online = state == State::Online;
     let busy = matches!(state, State::Probing | State::Reconnecting);
     let active = config.active_id.as_deref();
+
     menu.append(&MenuItem::with_id(app, "status", title, false, None::<&str>)?)?;
     if let Some(info) = info.filter(|_| online) {
-        menu.append(&MenuItem::with_id(app, "ip", info.ip, false, None::<&str>)?)?;
-        menu.append(&MenuItem::with_id(app, "balance", format!("¥{}", info.balance), false, None::<&str>)?)?;
+        let summary = if info.balance.is_empty() {
+            info.ip
+        } else {
+            format!("{} · ¥{}", info.ip, info.balance)
+        };
+        menu.append(&MenuItem::with_id(app, "summary", summary, false, None::<&str>)?)?;
     }
-    let connect = MenuItem::with_id(app, "connect", label("连接", "Connect"), active.is_some() && !busy && !online, None::<&str>)?;
-    let disconnect = MenuItem::with_id(app, "disconnect", label("断开", "Disconnect"), online && !busy, None::<&str>)?;
-    let keepalive = CheckMenuItem::with_id(app, "keepalive", label("自动保活", "Keep alive"), true, config.settings.keep_alive, None::<&str>)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+
+    let connect = MenuItem::with_id(
+        app,
+        "connect",
+        label("连接校园网", "Connect"),
+        active.is_some() && !busy && !online,
+        None::<&str>,
+    )?;
+    let disconnect = MenuItem::with_id(
+        app,
+        "disconnect",
+        label("断开连接", "Disconnect"),
+        online && !busy,
+        None::<&str>,
+    )?;
+    let keepalive = CheckMenuItem::with_id(
+        app,
+        "keepalive",
+        label("保持在线", "Keep connected"),
+        true,
+        config.settings.keep_alive,
+        None::<&str>,
+    )?;
     menu.append(&connect)?;
     menu.append(&disconnect)?;
     menu.append(&keepalive)?;
+
     if config.accounts.len() > 1 {
         let accounts = Submenu::new(app, label("切换账号", "Switch account"), !busy)?;
         for account in config.accounts {
-            accounts.append(&CheckMenuItem::with_id(app, format!("account:{}", account.id), account.name, true, active == Some(account.id.as_str()), None::<&str>)?)?;
+            accounts.append(&CheckMenuItem::with_id(
+                app,
+                format!("account:{}", account.id),
+                account.name,
+                true,
+                active == Some(account.id.as_str()),
+                None::<&str>,
+            )?)?;
         }
         menu.append(&accounts)?;
     }
-    menu.append(&MenuItem::with_id(app, "open", label("打开 NWAFU Srun", "Open NWAFU Srun"), true, None::<&str>)?)?;
-    menu.append(&MenuItem::with_id(app, "quit", label("退出", "Quit"), true, None::<&str>)?)?;
+
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        "open",
+        label("打开主界面", "Open NWAFU Srun"),
+        true,
+        None::<&str>,
+    )?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        "quit",
+        label("退出", "Quit"),
+        true,
+        None::<&str>,
+    )?)?;
     Ok((menu, format!("NWAFU Srun: {title}"), state))
 }
 
 fn icon(state: State) -> Image<'static> {
-    const SIZE: u32 = 24;
+    const SIZE: u32 = 44;
     let color = match state {
-        State::Online => [38, 166, 105],
-        State::ProxyConflict | State::OffCampus | State::Probing | State::Reconnecting => [205, 132, 44],
-        State::AuthFailed => [215, 76, 76],
-        _ => [120, 129, 141],
+        State::Online => [34, 160, 102],
+        State::ProxyConflict | State::Probing | State::Reconnecting => [205, 132, 44],
+        State::AuthFailed => [212, 72, 76],
+        _ => [124, 133, 145],
     };
     let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
     for y in 0..SIZE {
         for x in 0..SIZE {
-            let dx = x as f32 + 0.5 - 12.0;
-            let dy = 18.0 - y as f32;
+            let dx = x as f32 + 0.5 - 22.0;
+            let dy = 33.0 - y as f32;
             let r = dx.hypot(dy);
             let coverage = if dy > 0.65 * dx.abs() {
-                let arc = (r - 7.5).abs().min((r - 12.25).abs());
-                (1.6 - arc).clamp(0.0, 1.0)
-            } else { 0.0 };
-            let alpha = ((2.2 - r).clamp(0.0, 1.0).max(coverage) * 255.0) as u8;
+                let arc = (r - 13.5).abs().min((r - 22.5).abs());
+                (2.8 - arc).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let dot = (3.9 - r).clamp(0.0, 1.0);
+            let alpha = (dot.max(coverage) * 255.0) as u8;
             rgba.extend_from_slice(&[color[0], color[1], color[2], alpha]);
         }
     }
@@ -148,8 +222,20 @@ fn watch_network(app: AppHandle) {
         };
         let mut changes = monitor.interface_state();
         while changes.updated().await.is_ok() {
-            tokio::time::sleep(NETWORK_DEBOUNCE).await;
-            let _ = changes.get();
+            // Trailing-edge debounce: wait until a burst of DHCP/link events settles.
+            loop {
+                tokio::select! {
+                    res = changes.updated() => {
+                        if res.is_err() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(NETWORK_DEBOUNCE) => {
+                        let _ = changes.get();
+                        break;
+                    }
+                }
+            }
             let _ = app.state::<Runtime>().trigger(&app, Trigger::Network).await;
         }
     });
@@ -157,15 +243,22 @@ fn watch_network(app: AppHandle) {
 
 fn watch_wake(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        const INTERVAL: Duration = Duration::from_secs(5);
+        const INTERVAL: Duration = Duration::from_secs(15);
         let mut last = SystemTime::now();
         loop {
             tokio::time::sleep(INTERVAL).await;
             let now = SystemTime::now();
-            if now.duration_since(last).is_ok_and(|elapsed| elapsed >= 2 * INTERVAL) {
-                let _ = app.state::<Runtime>().trigger(&app, Trigger::Wake).await;
+            let slept = now
+                .duration_since(last)
+                .is_ok_and(|elapsed| elapsed >= Duration::from_secs(35));
+            last = now;
+            if slept {
+                let settings = app.state::<Runtime>().settings();
+                if settings.keep_alive && settings.wake_trigger {
+                    tokio::time::sleep(NETWORK_DEBOUNCE).await;
+                    let _ = app.state::<Runtime>().trigger(&app, Trigger::Wake).await;
+                }
             }
-            last = SystemTime::now();
         }
     });
 }

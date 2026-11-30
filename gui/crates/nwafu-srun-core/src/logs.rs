@@ -38,7 +38,7 @@ impl LogBuffer {
         let time = SystemTime::now().duration_since(UNIX_EPOCH)
             .unwrap_or_default().as_millis().min(u64::MAX as u128) as u64;
         let kind = match kind {
-            "debug" | "info" | "success" | "warning" | "error" => kind,
+            "debug" | "info" | "success" | "warning" | "error" | "auth" | "keepalive" | "status" => kind,
             "warn" => "warning",
             _ => "info",
         };
@@ -62,19 +62,19 @@ impl LogBuffer {
 // Match whole quoted values, including JSON escaped quotes, before generic
 // key/value forms. Never leave the suffix of an escaped credential behind.
 static JSON_SECRETS: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-    r#"(?i)("(?:password|passwd|pwd|token|access_token|refresh_token|id_token|authorization|cookie|set-cookie|secret|client_secret|info|chksum|challenge|username|session_id)"\s*:\s*)"(?:\\.|[^"\\])*""#
+    r#"(?i)("(?:password|passwd|pwd|token|access_token|refresh_token|id_token|authorization|cookie|set-cookie|secret|client_secret|info|chksum|challenge|username|session_id|data|csrf-token|_csrf(?:-[\w-]+)?)"\s*:\s*)"(?:\\.|[^"\\])*""#
 ).expect("valid JSON secret pattern"));
 static HEADERS: LazyLock<Regex> = LazyLock::new(|| Regex::new(
     r"(?im)\b(authorization|proxy-authorization|cookie|set-cookie)\s*:\s*[^\r\n]*"
 ).expect("valid header secret pattern"));
 static ASSIGNMENTS: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-    r#"(?i)\b(password|passwd|pwd|token|access_token|refresh_token|id_token|secret|client_secret|info|chksum|challenge|username|session_id)(\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;\}\]]+)"#
+    r#"(?i)\b(password|passwd|pwd|token|access_token|refresh_token|id_token|secret|client_secret|info|chksum|challenge|username|session_id|data|csrf-token|_csrf(?:-[\w-]+)?)(\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;\}\]]+)"#
 ).expect("valid assignment secret pattern"));
 static URL_CREDENTIALS: LazyLock<Regex> = LazyLock::new(|| Regex::new(
     r"(?i)(https?://)[^\s/@]+(?::[^\s/@]*)?@"
 ).expect("valid URL credentials pattern"));
 static ENCODED_ASSIGNMENTS: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-    r"(?i)\b(password|passwd|pwd|token|access_token|refresh_token|secret|info|chksum|username)%3d[^\s&]*"
+    r"(?i)\b(password|passwd|pwd|token|access_token|refresh_token|secret|info|chksum|username|data|csrf-token|_csrf(?:-[\w-]+)?)%3d[^\s&]*"
 ).expect("valid encoded assignment pattern"));
 
 /// Redacts structured protocol secrets, query strings, headers, and URL userinfo.
@@ -137,5 +137,19 @@ mod tests {
         let output = redact_with_secrets("failed abcdef and abc", &["abc", "abcdef", ""]);
         assert!(!output.contains("abc"));
         assert!(!output.contains("def"));
+    }
+
+    #[test]
+    fn redacts_sso_data_csrf_and_preserves_domain_categories() {
+        let redacted = redact("GET /site/sso?data=emgtQ046dXNlcjoxMjM4&_csrf-8800=tok123");
+        assert!(!redacted.contains("emgtQ046dXNlcjoxMjM4"));
+        assert!(!redacted.contains("tok123"));
+
+        let mut logs = LogBuffer::new(8);
+        logs.push("auth", "connected");
+        logs.push("keepalive", "online");
+        logs.push("status", "offline");
+        let kinds: Vec<_> = logs.snapshot().into_iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, vec!["auth", "keepalive", "status"]);
     }
 }

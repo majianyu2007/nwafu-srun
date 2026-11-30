@@ -7,7 +7,10 @@ use nwafu_srun_core::{
     diagnostics,
     keepalive::{Keepalive, ResultKind, State, Trigger},
     logs::{self, LogBuffer, LogEntry},
-    srun::{BindOptions, LoginInfo, MacAuthEntry, SelfServiceClient, SessionInfo, SrunClient, SrunError},
+    srun::{
+        errors::ErrorFeedback, mac_equal, BindOptions, LoginInfo, MacAuthEntry,
+        SelfServiceClient, SessionInfo, SrunClient, SrunError,
+    },
     store::{Account, GuiConfig, Settings, Store},
 };
 use serde::Serialize;
@@ -27,6 +30,7 @@ pub struct Snapshot {
     can_import: bool,
     desktop: bool,
     error: Option<String>,
+    error_feedback: Option<ErrorFeedback>,
 }
 
 #[derive(Serialize)]
@@ -42,6 +46,7 @@ struct Data {
     info: Option<LoginInfo>,
     logs: LogBuffer,
     error: Option<String>,
+    error_feedback: Option<ErrorFeedback>,
     balance_notice_day: Option<u64>,
     revision: u64,
 }
@@ -51,16 +56,20 @@ impl Data {
         self.machine = Keepalive::default();
         self.info = None;
         self.error = None;
+        self.error_feedback = None;
         self.client = None;
         self.balance_notice_day = None;
         self.revision = self.revision.wrapping_add(1);
     }
 
     fn auth(&self) -> UiResult<Option<Auth>> {
-        self.store.active_account().map(|account| {
-            let password = self.store.password(&account.id).map_err(display_error)?;
-            Ok((account.clone(), password))
-        }).transpose()
+        self.store
+            .active_account()
+            .map(|account| {
+                let password = self.store.password(&account.id).map_err(display_error)?;
+                Ok((account.clone(), password))
+            })
+            .transpose()
     }
 }
 
@@ -71,6 +80,7 @@ struct Inner {
     operation: AsyncMutex<()>,
     data: Mutex<Data>,
     reschedule: Notify,
+    cancel: Notify,
 }
 
 impl Runtime {
@@ -82,39 +92,82 @@ impl Runtime {
                 machine: Keepalive::default(),
                 client: None,
                 info: None,
-                logs: LogBuffer::new(160),
+                logs: LogBuffer::new(200),
                 error: None,
+                error_feedback: None,
                 balance_notice_day: None,
                 revision: 0,
             }),
             reschedule: Notify::new(),
+            cancel: Notify::new(),
         }))
     }
 
     pub fn settings(&self) -> Settings {
-        self.0.data.lock().unwrap().store.config().settings.clone()
+        self.0
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store
+            .config()
+            .settings
+            .clone()
     }
 
     #[cfg(desktop)]
     pub fn tray_status(&self) -> (State, Option<LoginInfo>, GuiConfig) {
-        let data = self.0.data.lock().unwrap();
-        (data.machine.state(), data.info.clone(), data.store.config().clone())
+        let data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            data.machine.state(),
+            data.info.clone(),
+            data.store.config().clone(),
+        )
     }
 
     #[cfg(target_os = "android")]
-    pub fn service_status(&self) -> (bool, &'static str) {
-        let data = self.0.data.lock().unwrap();
-        let enabled = data.store.config().settings.keep_alive && data.store.active_account().is_some();
-        (enabled, data.machine.state().key())
+    pub fn service_status(&self) -> (bool, &'static str, String, String, String) {
+        let data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
+        let enabled =
+            data.store.config().settings.keep_alive && data.store.active_account().is_some();
+        let state = data.machine.state().key();
+        let ip = data
+            .info
+            .as_ref()
+            .map(|i| i.ip.clone())
+            .unwrap_or_default();
+        let balance = data
+            .info
+            .as_ref()
+            .filter(|i| !i.balance.is_empty())
+            .map(|i| i.balance.clone())
+            .unwrap_or_default();
+        let locale = data.store.config().settings.locale.clone();
+        (enabled, state, ip, balance, locale)
     }
 
     pub fn log_system_error(&self, app: &AppHandle, error: impl std::fmt::Display) {
-        self.0.data.lock().unwrap().logs.push("error", &display_error(error));
+        self.0
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .logs
+            .push("error", &display_error(error));
+        self.publish(app);
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn log_warning(&self, app: &AppHandle, message: &str) {
+        self.0
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .logs
+            .push("warning", message);
         self.publish(app);
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let data = self.0.data.lock().unwrap();
+        let data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
         Snapshot {
             config: data.store.config().clone(),
             state: data.machine.state().key(),
@@ -123,6 +176,7 @@ impl Runtime {
             can_import: data.store.can_import(),
             desktop: cfg!(desktop),
             error: data.error.clone(),
+            error_feedback: data.error_feedback.clone(),
         }
     }
 
@@ -141,10 +195,14 @@ impl Runtime {
         tauri::async_runtime::spawn(async move {
             loop {
                 let (delay, revision) = {
-                    let data = runtime.0.data.lock().unwrap();
+                    let data = runtime.0.data.lock().unwrap_or_else(|e| e.into_inner());
                     let settings = &data.store.config().settings;
                     let delay = if settings.keep_alive && data.store.active_account().is_some() {
-                        data.machine.next_delay(settings.poll_secs, settings.retries, &settings.off_campus)
+                        data.machine.next_delay(
+                            settings.poll_secs,
+                            settings.retries,
+                            &settings.off_campus,
+                        )
                     } else {
                         None
                     };
@@ -168,14 +226,22 @@ impl Runtime {
     }
 
     pub async fn connect(&self, app: &AppHandle, force: bool) -> UiResult {
+        self.0.cancel.notify_waiters();
         self.check(app, Trigger::Manual, true, force, None).await
     }
 
-    async fn check(&self, app: &AppHandle, trigger: Trigger, manual_auth: bool, force: bool, revision: Option<u64>) -> UiResult {
+    async fn check(
+        &self,
+        app: &AppHandle,
+        trigger: Trigger,
+        manual_auth: bool,
+        force: bool,
+        revision: Option<u64>,
+    ) -> UiResult {
         let _operation = self.0.operation.lock().await;
-        let (account, client, authenticate, status_only, paused) = {
-            let mut data = self.0.data.lock().unwrap();
-            if revision.is_some_and(|revision| revision != data.revision) {
+        let (account, password_secret, client, authenticate, status_only, paused, start_revision) = {
+            let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
+            if revision.is_some_and(|rev| rev != data.revision) {
                 return Ok(());
             }
             let settings = &data.store.config().settings;
@@ -184,66 +250,130 @@ impl Runtime {
                 Trigger::Open => settings.authenticate_on_open || settings.keep_alive,
                 Trigger::Poll => settings.keep_alive,
                 Trigger::Network if settings.keep_alive && settings.network_trigger => true,
-                Trigger::Wake if (settings.keep_alive || (cfg!(mobile) && settings.authenticate_on_open)) && settings.wake_trigger => true,
+                Trigger::Wake if settings.keep_alive && settings.wake_trigger => true,
                 Trigger::Network | Trigger::Wake => return Ok(()),
             };
             if trigger == Trigger::Poll && !authenticate {
                 return Ok(());
             }
             let Some(account) = data.store.active_account().cloned() else {
-                return if manual_auth { Err("No account selected".into()) } else { Ok(()) };
+                return if manual_auth {
+                    Err("No account selected".into())
+                } else {
+                    Ok(())
+                };
             };
             let status_only = trigger == Trigger::Manual && !manual_auth;
-            let paused = status_only && matches!(data.machine.state(), State::Paused | State::AuthFailed);
+            let paused =
+                status_only && matches!(data.machine.state(), State::Paused | State::AuthFailed);
             if !paused && !data.machine.allows(trigger) {
                 return Ok(());
             }
             if matches!(trigger, Trigger::Network | Trigger::Wake | Trigger::Open) || status_only {
                 data.client = None;
             }
+            let password = data.store.password(&account.id).map_err(display_error)?;
+            let password_secret = password.clone().unwrap_or_default();
             let client = match data.client.take() {
-                Some(client) => Ok(client),
-                None => {
-                    let password = data.store.password(&account.id).map_err(display_error)?;
-                    Self::portal(&account, password)
+                Some(mut c) => {
+                    c.password = password_secret.clone();
+                    Ok(c)
                 }
+                None => Self::portal(&account, password),
             };
-            if manual_auth && client.as_ref().is_ok_and(|client| client.password.is_empty()) {
+            if manual_auth && password_secret.is_empty() {
                 return Err("Missing account password".into());
             }
             if !paused {
                 data.machine.begin(trigger);
             }
             data.error = None;
-            (account, client, authenticate, status_only, paused)
+            data.error_feedback = None;
+            (
+                account,
+                password_secret,
+                client,
+                authenticate,
+                status_only,
+                paused,
+                data.revision,
+            )
         };
         self.publish(app);
-        let (client, result) = match client {
-            Err(error) => (None, Err(error)),
-            Ok(mut client) => {
-                let status = client.get_login_info().await;
-                let result = match status {
-                    Ok(info) if info.username != account.username => {
-                        Err(SrunError::Internal("This device is signed in with a different account".into()))
-                    }
-                    Ok(info) if !authenticate || !(force || account.force && manual_auth) => Ok(info),
-                    Ok(_) => {
-                        self.reconnecting(app);
-                        match client.log_out(false).await {
-                            Ok(()) => client.log_in().await,
-                            Err(error) => Err(error),
+
+        let work = async {
+            match client {
+                Err(error) => (None, Err(error)),
+                Ok(mut client) => {
+                    let status = client.get_login_info().await;
+                    let should_force_relogin = force || (account.force && manual_auth);
+                    let result = match status {
+                        Ok(info) if info.username != account.username => {
+                            if authenticate && should_force_relogin {
+                                self.reconnecting(app);
+                                let prev_user = client.username.clone();
+                                if client.logout_mode == "portal" {
+                                    client.username = info.username.clone();
+                                }
+                                let out = client.log_out(false).await;
+                                client.username = prev_user;
+                                match out {
+                                    Ok(()) => {
+                                        if !client.timing.logout_settle.is_zero() {
+                                            tokio::time::sleep(client.timing.logout_settle).await;
+                                        }
+                                        client.ip.clear();
+                                        client.log_in().await
+                                    }
+                                    Err(error) => Err(error),
+                                }
+                            } else {
+                                Err(SrunError::Internal(
+                                    "This device is signed in with a different account".into(),
+                                ))
+                            }
                         }
-                    }
-                    Err(SrunError::NotOnline(_)) if authenticate && !client.password.is_empty() => {
-                        self.reconnecting(app);
-                        client.log_in().await
-                    }
-                    other => other,
-                };
-                (Some(client), result)
+                        Ok(info) if !authenticate || !should_force_relogin => Ok(info),
+                        Ok(_) => {
+                            self.reconnecting(app);
+                            match client.log_out(false).await {
+                                Ok(()) => {
+                                    if !client.timing.logout_settle.is_zero() {
+                                        tokio::time::sleep(client.timing.logout_settle).await;
+                                    }
+                                    client.ip.clear();
+                                    client.log_in().await
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                        Err(SrunError::NotOnline(_))
+                            if authenticate && !client.password.is_empty() =>
+                        {
+                            self.reconnecting(app);
+                            client.ip.clear();
+                            client.log_in().await
+                        }
+                        other => other,
+                    };
+                    (Some(client), result)
+                }
             }
         };
-        let mut data = self.0.data.lock().unwrap();
+
+        let outcome = tokio::select! {
+            _ = self.0.cancel.notified() => None,
+            res = work => Some(res),
+        };
+        let Some((client, result)) = outcome else {
+            return Ok(());
+        };
+
+        let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
+        if data.revision != start_revision {
+            return Ok(());
+        }
+
         let kind = match &result {
             Ok(_) => ResultKind::Online,
             Err(SrunError::NotOnline(_)) => ResultKind::Offline,
@@ -255,92 +385,192 @@ impl Runtime {
         if !matches!(kind, ResultKind::Unreachable | ResultKind::ProxyConflict) {
             data.client = client;
         }
-        let changed = !paused && data.machine.settled(kind);
+
+        let settings_keep_alive = data.store.config().settings.keep_alive;
+        let settlement = if paused {
+            if kind == ResultKind::Online {
+                let changed = data.machine.reconcile_online();
+                nwafu_srun_core::keepalive::Settlement {
+                    changed,
+                    reconnected: false,
+                }
+            } else {
+                nwafu_srun_core::keepalive::Settlement {
+                    changed: false,
+                    reconnected: false,
+                }
+            }
+        } else {
+            let mut s = data.machine.settled(kind);
+            // When opening GUI off-campus with keep-alive disabled, no 3s follow-up poll
+            // will run, so settle straight into OffCampus instead of leaving an error banner.
+            if trigger == Trigger::Open
+                && !settings_keep_alive
+                && kind == ResultKind::Unreachable
+                && data.machine.state() != State::OffCampus
+            {
+                s = data.machine.settled(ResultKind::Unreachable);
+            }
+            s
+        };
+
         let settings = &data.store.config().settings;
         let state = data.machine.state();
         let all = settings.notification == "all";
         let notify = settings.notification != "off";
         let zh = settings.locale == "zh-CN";
         let balance = settings.low_balance.and_then(|threshold| {
-            result.as_ref().ok().and_then(|info| info.balance_f64()).filter(|balance| *balance < threshold)
+            result
+                .as_ref()
+                .ok()
+                .and_then(|info| info.balance_f64())
+                .filter(|balance| *balance < threshold)
         });
-        let (error, response) = match result {
+        let (error, feedback, response) = match result {
             Ok(info) => {
                 data.info = Some(info);
-                (None, Ok(()))
+                (None, None, Ok(()))
             }
             Err(SrunError::NotOnline(_)) if !manual_auth => {
                 data.info = None;
-                (None, Ok(()))
+                (None, None, Ok(()))
             }
             Err(err) => {
                 data.info = None;
-                let message = logs::redact_with_secrets(&err.to_string(), &[
-                    data.client.as_ref().map_or("", |client| client.password.as_str()),
-                ]);
-                if changed || trigger == Trigger::Manual {
+                let mut fb = err.to_feedback();
+                let message = logs::redact_with_secrets(&fb.message, &[&password_secret]);
+                fb.message = message.clone();
+                if settlement.changed || trigger == Trigger::Manual {
                     data.logs.push("error", &message);
                 }
-                let visible = (state != State::OffCampus || trigger == Trigger::Manual).then(|| message.clone());
-                (visible, Err(message))
+                let visible = state != State::OffCampus || trigger == Trigger::Manual;
+                (
+                    visible.then(|| message.clone()),
+                    visible.then_some(fb),
+                    Err(message),
+                )
             }
         };
         data.error = error;
-        if changed {
-            data.logs.push(if status_only { "status" } else { "keepalive" }, state.key());
+        data.error_feedback = feedback;
+        if settlement.reconnected {
+            data.logs.push("auth", "reconnected");
+        } else if settlement.changed {
+            data.logs.push(
+                if status_only {
+                    "status"
+                } else if manual_auth {
+                    "auth"
+                } else {
+                    "keepalive"
+                },
+                state.key(),
+            );
         }
-        let day = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() / 86_400;
-        let low_balance = notify && balance.is_some() && data.balance_notice_day != Some(day);
+        // Align daily low-balance throttle to Asia/Shanghai (UTC+8) for NWAFU campus users.
+        let local_day = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_add(8 * 3600)
+            / 86_400;
+        let low_balance =
+            notify && balance.is_some() && data.balance_notice_day != Some(local_day);
         if low_balance {
-            data.balance_notice_day = Some(day);
+            data.balance_notice_day = Some(local_day);
         }
         drop(data);
         self.changed(app);
-        if notify && changed && (all || matches!(state, State::AuthFailed | State::ProxyConflict)) {
+        if notify
+            && (settlement.changed || settlement.reconnected)
+            && (all || matches!(state, State::AuthFailed | State::ProxyConflict))
+        {
             crate::platform::notify(app, state_message(state, zh));
         }
         if low_balance {
-            crate::platform::notify(app, if zh { "校园网余额不足" } else { "Campus network balance is low" });
+            crate::platform::notify(
+                app,
+                if zh {
+                    "校园网余额不足"
+                } else {
+                    "Campus network balance is low"
+                },
+            );
         }
         response
     }
 
     fn reconnecting(&self, app: &AppHandle) {
-        self.0.data.lock().unwrap().machine.reconnecting();
+        self.0
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .machine
+            .reconnecting();
         self.publish(app);
     }
 
     fn portal(account: &Account, password: Option<String>) -> Result<SrunClient, SrunError> {
-        let mut client = SrunClient::new(&account.username, password.unwrap_or_default(), &account.acid, account.bind.clone())?;
+        let mut client = SrunClient::new(
+            &account.username,
+            password.unwrap_or_default(),
+            &account.acid,
+            account.bind.clone(),
+        )?;
         client.logout_mode.clone_from(&account.logout_mode);
         Ok(client)
     }
 
     fn require_auth(&self) -> UiResult<Auth> {
-        self.0.data.lock().unwrap().auth()?.ok_or_else(|| "No account selected".into())
+        self.0
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .auth()?
+            .ok_or_else(|| "No account selected".into())
     }
 
     pub async fn disconnect(&self, app: &AppHandle) -> UiResult {
+        self.0.cancel.notify_waiters();
         let _operation = self.0.operation.lock().await;
         let (account, password) = self.require_auth()?;
-        let cached = self.0.data.lock().unwrap().client.take();
+        let secret = password.clone().unwrap_or_default();
+        let cached = self
+            .0
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .client
+            .take();
         let mut portal = match cached {
             Some(client) => client,
-            None => Self::portal(&account, password).map_err(display_error)?,
+            None => Self::portal(&account, password)
+                .map_err(|e| redact_err(e, &secret))?,
         };
         let status = portal.get_login_info().await;
-        match &status {
-            Ok(info) if info.username == account.username => portal.log_out(false).await.map_err(display_error)?,
-            Ok(_) => return Err("This device is signed in with a different account".into()),
-            Err(SrunError::NotOnline(_)) => {},
-            Err(_) => return Err(display_error(status.unwrap_err())),
+        match status {
+            Ok(info) => {
+                if info.username != account.username && portal.logout_mode != "portal" {
+                    return Err("This device is signed in with a different account".into());
+                }
+                if info.username != account.username {
+                    portal.username = info.username;
+                }
+                portal
+                    .log_out(false)
+                    .await
+                    .map_err(|e| redact_err(e, &secret))?;
+            }
+            Err(SrunError::NotOnline(_)) => {}
+            Err(err) => return Err(redact_err(err, &secret)),
         }
         {
-            let mut data = self.0.data.lock().unwrap();
+            let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
             let pause = data.store.config().settings.pause_on_logout;
             data.machine.logged_out(pause);
             data.info = None;
             data.error = None;
+            data.error_feedback = None;
             data.revision = data.revision.wrapping_add(1);
             data.logs.push("auth", "disconnected");
         }
@@ -348,31 +578,46 @@ impl Runtime {
         Ok(())
     }
 
-    async fn self_service(&self) -> UiResult<SelfServiceClient> {
+    async fn self_service(&self) -> UiResult<(SelfServiceClient, String)> {
         let (account, password) = self.require_auth()?;
         let password = password.ok_or_else(|| "Missing account password".to_string())?;
-        let mut client = SelfServiceClient::new(account.bind).map_err(display_error)?;
-        client.sso_login_with_password(&account.username, &password).await
-            .map_err(|error| logs::redact_with_secrets(&error.to_string(), &[&password]))?;
-        Ok(client)
+        let mut client =
+            SelfServiceClient::new(account.bind).map_err(|e| redact_err(e, &password))?;
+        client
+            .sso_login_with_password(&account.username, &password)
+            .await
+            .map_err(|e| redact_err(e, &password))?;
+        Ok((client, password))
     }
 
     pub async fn sessions(&self) -> UiResult<Sessions> {
         let _operation = self.0.operation.lock().await;
-        let client = self.self_service().await?;
-        let (sessions, macs) = tokio::try_join!(client.list_sessions(), client.list_mac_auth()).map_err(display_error)?;
+        let (client, secret) = self.self_service().await?;
+        let (sessions, macs) = tokio::try_join!(client.list_sessions(), client.list_mac_auth())
+            .map_err(|e| redact_err(e, &secret))?;
         Ok(Sessions { sessions, macs })
     }
 
     pub async fn end_session(&self, app: &AppHandle, id: &str) -> UiResult {
         let _operation = self.0.operation.lock().await;
-        let client = self.self_service().await?;
-        let session = client.list_sessions().await.map_err(display_error)?.into_iter().find(|s| s.id == id)
+        let (client, secret) = self.self_service().await?;
+        let session = client
+            .list_sessions()
+            .await
+            .map_err(|e| redact_err(e, &secret))?
+            .into_iter()
+            .find(|s| s.id == id)
             .ok_or_else(|| "Session is no longer online".to_string())?;
-        client.end_session(&session).await.map_err(display_error)?;
+        client
+            .end_session(&session)
+            .await
+            .map_err(|e| redact_err(e, &secret))?;
         let cleared = {
-            let mut data = self.0.data.lock().unwrap();
-            let own = data.info.as_ref().is_some_and(|info| !info.mac.is_empty() && info.mac == session.mac);
+            let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
+            let own = data
+                .info
+                .as_ref()
+                .is_some_and(|info| !info.mac.is_empty() && mac_equal(&info.mac, &session.mac));
             if own {
                 let pause = data.store.config().settings.pause_on_logout;
                 data.machine.logged_out(pause);
@@ -383,16 +628,23 @@ impl Runtime {
             data.logs.push("auth", "session_ended");
             own
         };
-        if cleared { self.changed(app); } else { self.publish(app); }
+        if cleared {
+            self.changed(app);
+        } else {
+            self.publish(app);
+        }
         Ok(())
     }
 
     pub async fn end_all_sessions(&self, app: &AppHandle) -> UiResult {
         let _operation = self.0.operation.lock().await;
-        let client = self.self_service().await?;
-        let count = client.end_all_sessions().await.map_err(display_error)?;
+        let (client, secret) = self.self_service().await?;
+        let count = client
+            .end_all_sessions()
+            .await
+            .map_err(|e| redact_err(e, &secret))?;
         if count > 0 {
-            let mut data = self.0.data.lock().unwrap();
+            let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
             let pause = data.store.config().settings.pause_on_logout;
             data.machine.logged_out(pause);
             data.info = None;
@@ -408,26 +660,48 @@ impl Runtime {
         let _operation = self.0.operation.lock().await;
         let (account, password) = self.require_auth()?;
         let password = password.ok_or_else(|| "Missing account password".to_string())?;
-        let mut client = Self::portal(&account, Some(password)).map_err(display_error)?;
-        let info = client.get_login_info().await.map_err(display_error)?;
+        let mut client =
+            Self::portal(&account, Some(password.clone())).map_err(|e| redact_err(e, &password))?;
+        let info = client
+            .get_login_info()
+            .await
+            .map_err(|e| redact_err(e, &password))?;
         if info.username != account.username {
             return Err("This device is signed in with a different account".into());
         }
-        if enabled { client.bind_mac_auth("NWAFU Srun").await } else { client.unbind_mac_auth().await }.map_err(display_error)?;
-        self.0.data.lock().unwrap().logs.push("auth", if enabled { "mac_bound" } else { "mac_unbound" });
+        if enabled {
+            client.bind_mac_auth("NWAFU Srun").await
+        } else {
+            client.unbind_mac_auth().await
+        }
+        .map_err(|e| redact_err(e, &password))?;
+        self.0
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .logs
+            .push("auth", if enabled { "mac_bound" } else { "mac_unbound" });
         self.publish(app);
         Ok(())
     }
 
-    pub async fn update_account(&self, app: &AppHandle, update: impl FnOnce(&mut Store) -> UiResult) -> UiResult {
-        let _operation = self.0.operation.lock().await;
+    pub async fn update_account(
+        &self,
+        app: &AppHandle,
+        update: impl FnOnce(&mut Store) -> UiResult,
+    ) -> UiResult {
         let (sync_result, trigger) = {
-            let mut data = self.0.data.lock().unwrap();
+            let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
             update(&mut data.store)?;
             data.reset_account();
-            let trigger = if data.store.config().settings.keep_alive { Trigger::Poll } else { Trigger::Manual };
+            let trigger = if data.store.config().settings.keep_alive {
+                Trigger::Poll
+            } else {
+                Trigger::Manual
+            };
             (Self::sync_cli(&data.store), trigger)
         };
+        self.0.cancel.notify_waiters();
         self.changed(app);
         spawn_trigger(app, trigger);
         if let Err(error) = sync_result {
@@ -444,26 +718,41 @@ impl Runtime {
     }
 
     pub async fn save_settings(&self, app: &AppHandle, settings: Settings) -> UiResult {
-        let previous = {
-            let _operation = self.0.operation.lock().await;
-            let mut data = self.0.data.lock().unwrap();
-            let previous = data.store.config().settings.clone();
-            crate::platform::set_autostart(app, &previous, &settings)?;
-            if let Err(error) = data.store.save_settings(settings.clone()) {
-                let _ = crate::platform::set_autostart(app, &settings, &previous);
-                return Err(display_error(error));
+        let previous = self.settings();
+        // Persist & validate first inside fast lock, then apply OS autostart outside lock.
+        {
+            let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
+            data.store
+                .save_settings(settings.clone())
+                .map_err(display_error)?;
+            if !previous.keep_alive && settings.keep_alive {
+                data.machine.resume();
             }
             data.revision = data.revision.wrapping_add(1);
-            previous
-        };
+        }
+        if let Err(error) = crate::platform::set_autostart(app, &previous, &settings) {
+            let mut data = self.0.data.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = data.store.save_settings(previous);
+            return Err(error);
+        }
+        self.0.cancel.notify_waiters();
         self.changed(app);
         if previous.keep_alive != settings.keep_alive && settings.keep_alive {
             let runtime = self.clone();
             let app = app.clone();
-            tauri::async_runtime::spawn(async move { let _ = runtime.trigger(&app, Trigger::Poll).await; });
+            tauri::async_runtime::spawn(async move {
+                let _ = runtime.trigger(&app, Trigger::Poll).await;
+            });
         }
         if !previous.auto_sync_cli && settings.auto_sync_cli {
-            let result = Self::sync_cli(&self.0.data.lock().unwrap().store);
+            let result = Self::sync_cli(
+                &self
+                    .0
+                    .data
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .store,
+            );
             if let Err(error) = result {
                 self.log_system_error(app, error);
             }
@@ -472,20 +761,37 @@ impl Runtime {
     }
 
     pub fn export_cli(&self) -> UiResult {
-        self.0.data.lock().unwrap().store.export_cli().map(|_| ()).map_err(display_error)
+        self.0
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store
+            .export_cli()
+            .map(|_| ())
+            .map_err(display_error)
     }
 
     pub async fn diagnostics(&self) -> Vec<diagnostics::DiagnosticResult> {
-        let bind = self.0.data.lock().unwrap().store.active_account().map(|account| account.bind.clone()).unwrap_or_else(BindOptions::default);
+        let bind = self
+            .0
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store
+            .active_account()
+            .map(|account| account.bind.clone())
+            .unwrap_or_else(BindOptions::default);
         diagnostics::run(&bind).await
     }
 
     #[cfg(target_os = "android")]
-    pub async fn service_stopped(&self, app: &AppHandle) -> UiResult {
-        let mut settings = self.settings();
-        settings.keep_alive = false;
-        self.save_settings(app, settings).await
+    pub fn service_stopped(&self, app: &AppHandle) {
+        self.log_warning(app, "Android foreground service stopped by system");
     }
+}
+
+fn redact_err(error: impl std::fmt::Display, secret: &str) -> String {
+    logs::redact_with_secrets(&error.to_string(), &[secret])
 }
 
 pub fn display_error(error: impl std::fmt::Display) -> String {
@@ -518,7 +824,9 @@ pub fn state_message(state: State, zh: bool) -> &'static str {
 pub fn spawn_trigger(app: &AppHandle, trigger: Trigger) {
     let app = app.clone();
     let runtime = app.state::<Runtime>().inner().clone();
-    tauri::async_runtime::spawn(async move { let _ = runtime.trigger(&app, trigger).await; });
+    tauri::async_runtime::spawn(async move {
+        let _ = runtime.trigger(&app, trigger).await;
+    });
 }
 
 pub const NETWORK_DEBOUNCE: Duration = Duration::from_millis(2500);
