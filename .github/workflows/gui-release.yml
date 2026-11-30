@@ -113,7 +113,7 @@ jobs:
           NO_STRIP: 'true'
         run: |
           VERSION_ARGS=()
-          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-.*)?$ ]]; then
             printf '{"version":"%s"}\n' "${BASH_REMATCH[1]}" > "$RUNNER_TEMP/tauri-version.json"
             VERSION_ARGS=(--config "$RUNNER_TEMP/tauri-version.json")
           fi
@@ -181,7 +181,7 @@ jobs:
       - name: Package APK
         run: |
           VERSION_ARGS=()
-          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-.*)?$ ]]; then
             printf '{"version":"%s"}\n' "${BASH_REMATCH[1]}" > "$RUNNER_TEMP/tauri-version.json"
             VERSION_ARGS=(--config "$RUNNER_TEMP/tauri-version.json")
           fi
@@ -227,7 +227,7 @@ jobs:
       - name: Build unsigned device archive
         run: |
           VERSION_ARGS=()
-          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-.*)?$ ]]; then
             printf '{"version":"%s"}\n' "${BASH_REMATCH[1]}" > "$RUNNER_TEMP/tauri-version.json"
             VERSION_ARGS=(--config "$RUNNER_TEMP/tauri-version.json")
           fi
